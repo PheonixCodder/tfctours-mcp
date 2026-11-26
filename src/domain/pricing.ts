@@ -1,0 +1,254 @@
+import type { CanonicalRoomType } from "./aliases.js";
+
+export interface MarkupOptions {
+  markupPkr?: number;
+  markupPercent?: number;
+}
+
+export interface FamilyParty {
+  adults: number;
+  childrenWithBed: number;
+  childrenWithoutBed: number;
+  infants: number;
+}
+
+export interface RoomAllocationItem {
+  roomType: CanonicalRoomType;
+  persons: number;
+}
+
+export interface PricedTier {
+  tfcNetPkr: number | null;
+  retailPkr: number | null;
+  onRequest: boolean;
+}
+
+export interface FamilyPricingBreakdown {
+  roomType: CanonicalRoomType;
+  billableSeats: number;
+  adultUnitNetPkr: number | null;
+  adultUnitRetailPkr: number | null;
+  childWithoutBedUnitNetPkr: number | null;
+  infantUnitNetPkr: number | null;
+  totalNetPkr: number | null;
+  totalRetailPkr: number | null;
+  hasOnRequestComponents: boolean;
+  onRequestNotes: string[];
+}
+
+export interface MixedRoomPricingBreakdown {
+  allocations: {
+    roomType: CanonicalRoomType;
+    persons: number;
+    unitNetPkr: number | null;
+    unitRetailPkr: number | null;
+    subtotalNetPkr: number | null;
+    subtotalRetailPkr: number | null;
+  }[];
+  totalPersons: number;
+  totalNetPkr: number | null;
+  totalRetailPkr: number | null;
+  hasOnRequestComponents: boolean;
+  onRequestNotes: string[];
+}
+
+export type TimeWindow = "morning" | "afternoon" | "evening" | "night";
+
+/**
+ * Applies Al Ramlah markup strictly on top of positive true TFC net PKR (CONST-DOM-01).
+ * Any 0, null, or undefined net rate MUST remain null ("On Request") — NEVER 0 + markupPkr.
+ */
+export function applyAlRamlahMarkup(
+  netPkr: number | null | undefined,
+  options: MarkupOptions = {},
+): PricedTier {
+  if (netPkr === null || netPkr === undefined || !Number.isFinite(netPkr) || netPkr <= 0) {
+    return { tfcNetPkr: null, retailPkr: null, onRequest: true };
+  }
+  const roundedNet = Math.round(netPkr);
+  const pctAdd =
+    options.markupPercent && options.markupPercent > 0
+      ? Math.round((roundedNet * options.markupPercent) / 100)
+      : 0;
+  const flatAdd =
+    options.markupPkr && options.markupPkr > 0 ? Math.round(options.markupPkr) : 0;
+
+  return {
+    tfcNetPkr: roundedNet,
+    retailPkr: roundedNet + pctAdd + flatAdd,
+    onRequest: false,
+  };
+}
+
+/**
+ * Computes true TFC net PKR from selling price and optional agent incentive (CONST-DOM-01).
+ */
+export function normalizeTfcNetPkr(
+  sellingPkr: number | null | undefined,
+  incentivePkr: number | null | undefined = 0,
+): number | null {
+  if (sellingPkr === null || sellingPkr === undefined || !Number.isFinite(sellingPkr) || sellingPkr <= 0) {
+    return null;
+  }
+  const inc =
+    incentivePkr && Number.isFinite(incentivePkr) && incentivePkr > 0
+      ? incentivePkr
+      : 0;
+  const net = Math.round(sellingPkr - inc);
+  return net > 0 ? net : null;
+}
+
+/**
+ * Haramain Family, Bed & Seat Math (CONST-DOM-02):
+ * billableSeats = Adults + ChildrenWithBed + ChildrenWithoutBed.
+ * Infants consume 0 flight seats and 0 hotel beds.
+ */
+export function computeFamilyPricing(params: {
+  roomType: CanonicalRoomType;
+  adultNetPkr: number | null;
+  childWithoutBedNetPkr: number | null;
+  infantNetPkr: number | null;
+  party: FamilyParty;
+  markup?: MarkupOptions;
+}): FamilyPricingBreakdown {
+  const { roomType, party, markup } = params;
+  const billableSeats =
+    party.adults + party.childrenWithBed + party.childrenWithoutBed;
+  const adultTier = applyAlRamlahMarkup(params.adultNetPkr, markup);
+  const cwbTier = applyAlRamlahMarkup(params.childWithoutBedNetPkr, markup);
+  const infantTier = applyAlRamlahMarkup(params.infantNetPkr, {});
+
+  const notes: string[] = [];
+  let totalNet = 0;
+  let totalRetail = 0;
+  let missingCore = false;
+
+  const bedPax = party.adults + party.childrenWithBed;
+  if (bedPax > 0) {
+    if (adultTier.onRequest || adultTier.tfcNetPkr === null || adultTier.retailPkr === null) {
+      missingCore = true;
+      notes.push(`${roomType} room rate is On Request`);
+    } else {
+      totalNet += bedPax * adultTier.tfcNetPkr;
+      totalRetail += bedPax * adultTier.retailPkr;
+    }
+  }
+
+  if (party.childrenWithoutBed > 0) {
+    if (cwbTier.onRequest || cwbTier.tfcNetPkr === null || cwbTier.retailPkr === null) {
+      notes.push("Child without bed rate is On Request");
+    } else {
+      totalNet += party.childrenWithoutBed * cwbTier.tfcNetPkr;
+      totalRetail += party.childrenWithoutBed * cwbTier.retailPkr;
+    }
+  }
+
+  if (party.infants > 0) {
+    if (infantTier.onRequest || infantTier.tfcNetPkr === null || infantTier.retailPkr === null) {
+      notes.push("Infant fare is On Request / TBC");
+    } else {
+      totalNet += party.infants * infantTier.tfcNetPkr;
+      totalRetail += party.infants * infantTier.retailPkr;
+    }
+  }
+
+  return {
+    roomType,
+    billableSeats,
+    adultUnitNetPkr: adultTier.tfcNetPkr,
+    adultUnitRetailPkr: adultTier.retailPkr,
+    childWithoutBedUnitNetPkr: cwbTier.tfcNetPkr,
+    infantUnitNetPkr: infantTier.tfcNetPkr,
+    totalNetPkr: missingCore ? null : totalNet,
+    totalRetailPkr: missingCore ? null : totalRetail,
+    hasOnRequestComponents: notes.length > 0,
+    onRequestNotes: notes,
+  };
+}
+
+/**
+ * Split / mixed-room family allocation pricing (e.g. 1 Triple + 1 Double for a family of 5).
+ */
+export function computeMixedRoomPricing(
+  roomRates: Record<CanonicalRoomType, PricedTier>,
+  allocations: RoomAllocationItem[],
+): MixedRoomPricingBreakdown {
+  let totalNet = 0;
+  let totalRetail = 0;
+  let totalPersons = 0;
+  let missingAny = false;
+  const notes: string[] = [];
+
+  const breakdown = allocations.map((item) => {
+    totalPersons += item.persons;
+    const tier = roomRates[item.roomType];
+    if (!tier || tier.onRequest || tier.tfcNetPkr === null || tier.retailPkr === null) {
+      missingAny = true;
+      notes.push(`${item.roomType} (${item.persons} pax) is On Request`);
+      return {
+        roomType: item.roomType,
+        persons: item.persons,
+        unitNetPkr: null,
+        unitRetailPkr: null,
+        subtotalNetPkr: null,
+        subtotalRetailPkr: null,
+      };
+    }
+    const subNet = tier.tfcNetPkr * item.persons;
+    const subRetail = tier.retailPkr * item.persons;
+    totalNet += subNet;
+    totalRetail += subRetail;
+    return {
+      roomType: item.roomType,
+      persons: item.persons,
+      unitNetPkr: tier.tfcNetPkr,
+      unitRetailPkr: tier.retailPkr,
+      subtotalNetPkr: subNet,
+      subtotalRetailPkr: subRetail,
+    };
+  });
+
+  return {
+    allocations: breakdown,
+    totalPersons,
+    totalNetPkr: missingAny ? null : totalNet,
+    totalRetailPkr: missingAny ? null : totalRetail,
+    hasOnRequestComponents: missingAny,
+    onRequestNotes: notes,
+  };
+}
+
+export function parseDistanceMeters(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const kmMatch = trimmed.match(/([\d.]+)\s*km/);
+  if (kmMatch?.[1]) return Math.round(Number(kmMatch[1]) * 1000);
+  const numMatch = trimmed.match(/(\d+(?:\.\d+)?)/);
+  if (numMatch?.[1]) return Math.round(Number(numMatch[1]));
+  return null;
+}
+
+export function isShuttleHotel(name: string, distanceMeters: number | null): boolean {
+  if (/shuttle/i.test(name)) return true;
+  if (distanceMeters !== null && distanceMeters >= 1200) return true;
+  return false;
+}
+
+export function parseSingleBaggageKg(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const m = raw.match(/(\d{2})/);
+  return m?.[1] ? Number(m[1]) : null;
+}
+
+export function classifyTimeWindow(timeStr: string | null | undefined): TimeWindow | null {
+  if (!timeStr) return null;
+  const m = timeStr.match(/^(\d{1,2}):(\d{2})/);
+  if (!m?.[1]) return null;
+  const hour = Number(m[1]);
+  if (hour >= 5 && hour < 12) return "morning";
+  if (hour >= 12 && hour < 17) return "afternoon";
+  if (hour >= 17 && hour < 22) return "evening";
+  return "night";
+}

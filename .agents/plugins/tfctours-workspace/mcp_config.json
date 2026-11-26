@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tfctours": {
+      "command": "node",
+      "args": ["dist/index.js"]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "tfctours-workspace",
+  "version": "0.1.0",
+  "description": "Al Ramlah Travels — The Flight Centre (groups.tfctours.com) B2B Agent Portal MCP workspace plugin",
+  "mcpConfig": "./mcp_config.json"
+}
