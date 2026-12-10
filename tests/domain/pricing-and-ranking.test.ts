@@ -181,6 +181,6 @@ describe("Domain Pricing, Family Math, Aliases & Ranking (Specs 0003-0004)", () 
     expect(ticket.airlineCanonical).toBe("PIA");
     expect(ticket.origin).toBe("LHE");
     expect(ticket.destination).toBe("JED");
-    expect(ticket.adultRetailPkr).toBe(187000);
+    expect(ticket.adultRetailPkr).toBe(188000);
   });
 });

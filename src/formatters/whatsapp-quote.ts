@@ -1,4 +1,5 @@
 import type { CanonicalRoomType } from "../domain/aliases.js";
+import { computeInfantRetailPkr } from "../domain/pricing.js";
 import type { NormalizedUmrahPackage } from "../domain/ranking.js";
 import type { NormalizedGroupTicket } from "../site/tickets.js";
 
@@ -10,7 +11,7 @@ const AGENCY_WEB = "https://alramlahtravels.com";
 const SUPPLIER_REDACTION_PATTERNS: readonly RegExp[] = [
   /\btfc\s*tours?(?:\.com)?\b/gi,
   /\bgroups\.tfctours\.com\b/gi,
-  /\bthe\s+flight\s+centre\b/gi,
+  /\bthe\s+flight\s+cent(?:re|er)\b/gi,
   /\btfc\s+as\s+supplier\b/gi,
   /\btfc\s*#?\d+\b/gi,
   /\btfc-own:[a-f0-9]+\b/gi,
@@ -18,14 +19,26 @@ const SUPPLIER_REDACTION_PATTERNS: readonly RegExp[] = [
   /\btfcNetPkr\b/gi,
   /\bincentivePkr\b/gi,
   /\bportalPsfMarginPkr\b/gi,
+  /\btfc\b/gi,
 ];
 
-export function stripSupplierBranding(text: string): string {
+export function stripSupplierBranding(
+  text: string,
+  options?: { replaceWith?: string },
+): string {
+  const replacement = options?.replaceWith ?? "Al Ramlah Offer";
   let out = text;
   for (const re of SUPPLIER_REDACTION_PATTERNS) {
-    out = out.replace(re, "Al Ramlah Offer");
+    out = out.replace(re, replacement);
   }
-  return out.replace(/[^\S\n]{2,}/g, " ").trim();
+  return out
+    .replace(/[^\S\n]{2,}/g, " ")
+    .replace(/^[\s\-–—/|,:;.*]+|[\s\-–—/|,:;]+$/g, "")
+    .trim();
+}
+
+export function stripSupplierBrandingToEmpty(text: string): string {
+  return stripSupplierBranding(text, { replaceWith: "" });
 }
 
 function formatPkr(amount: number | null): string {
@@ -70,16 +83,18 @@ export function formatAlRamlahWhatsAppQuote(
       const dist = pkg.makkahHotel.distanceMeters
         ? ` (${pkg.makkahHotel.distanceMeters}m${pkg.makkahHotel.isShuttle ? " · Shuttle" : ""})`
         : "";
+      const cleanHotel = stripSupplierBrandingToEmpty(pkg.makkahHotel.name) || "Makkah Hotel";
       lines.push(
-        `🕋 *Makkah (${pkg.makkahNights}N):* ${stripSupplierBranding(pkg.makkahHotel.name)}${dist}`,
+        `🕋 *Makkah (${pkg.makkahNights}N):* ${cleanHotel}${dist}`,
       );
     }
     if (pkg.madinahHotel) {
       const dist = pkg.madinahHotel.distanceMeters
         ? ` (${pkg.madinahHotel.distanceMeters}m)`
         : "";
+      const cleanHotel = stripSupplierBrandingToEmpty(pkg.madinahHotel.name) || "Madinah Hotel";
       lines.push(
-        `🕌 *Madinah (${pkg.madinahNights}N):* ${stripSupplierBranding(pkg.madinahHotel.name)}${dist}`,
+        `🕌 *Madinah (${pkg.madinahNights}N):* ${cleanHotel}${dist}`,
       );
     }
     lines.push(
@@ -149,7 +164,13 @@ export function formatAlRamlahTicketWhatsAppQuote(
     }
     const fares = [`Adult: ${formatPkr(t.adultRetailPkr)}`];
     if (t.childRetailPkr !== null) fares.push(`Child: ${formatPkr(t.childRetailPkr)}`);
-    if (t.infantNetPkr !== null) fares.push(`Infant: ${formatPkr(t.infantNetPkr)}`);
+    const infantRetail =
+      t.infantRetailPkr !== undefined && t.infantRetailPkr !== null
+        ? t.infantRetailPkr
+        : computeInfantRetailPkr(t.infantNetPkr);
+    if (infantRetail !== null) {
+      fares.push(`Infant: ${formatPkr(infantRetail)}`);
+    }
     lines.push(`💰 *Fare:* ${fares.join(" | ")}`);
     lines.push("");
   });

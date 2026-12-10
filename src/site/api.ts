@@ -1,6 +1,23 @@
+import { resolve } from "node:path";
 import type { Page } from "playwright-core";
-import { TFC_BASE_URL, TFC_DASHBOARD_URL, TFC_LOGIN_URL, getTfcPage, withBrowserPageLock } from "../chrome.js";
+import {
+  TFC_BASE_URL,
+  TFC_DASHBOARD_URL,
+  TFC_LOGIN_URL,
+  getTfcPage,
+  withBrowserPageLock,
+} from "../chrome.js";
 import { logger } from "../logger.js";
+import {
+  TfcCooldownError,
+  assertTfcCircuitClosed,
+  defaultTfcCooldownFilePath,
+  detectTfcChallengeBody,
+  isTfcCircuitBreakerStatus,
+  tripTfcCircuitBreaker,
+  waitForTfcPacingSlot,
+  type TfcPacingOptions,
+} from "./pacing.js";
 import { ensureAuthenticated } from "./session.js";
 
 /**
@@ -31,7 +48,11 @@ const ALLOWED_GET_PATTERNS: readonly RegExp[] = [
 
 export function isAllowedReadOnlyApiPath(apiPath: string): boolean {
   const normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
-  if (/\/(book|hold|confirm|cancel|pay|deposit|delete|remove|create|update|save)\b/i.test(normalized)) {
+  if (
+    /\/(book|hold|confirm|cancel|pay|deposit|delete|remove|create|update|save)\b/i.test(
+      normalized,
+    )
+  ) {
     return false;
   }
   return ALLOWED_GET_PATTERNS.some((re) => re.test(normalized));
@@ -45,10 +66,24 @@ export function assertReadOnlyApiPath(apiPath: string): void {
   }
 }
 
+interface BrowserGetResponse {
+  ok: boolean;
+  status: number;
+  text: string;
+  contentType?: string | null;
+  cfMitigated?: string | null;
+}
+
+const recentRefreshWindowByKey = new Map<string, number>();
+
+export function resetTfcAuthRefreshHistory(): void {
+  recentRefreshWindowByKey.clear();
+}
+
 async function executeBrowserGet(
   page: Page,
   fullUrl: string,
-): Promise<{ ok: boolean; status: number; text: string }> {
+): Promise<BrowserGetResponse> {
   return page.evaluate(async (url: string) => {
     const token =
       localStorage.getItem("frontend_token") ??
@@ -62,7 +97,9 @@ async function executeBrowserGet(
       accept: "application/json",
     };
     if (token) {
-      headers.authorization = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+      headers.authorization = token.startsWith("Bearer ")
+        ? token
+        : `Bearer ${token}`;
     }
     const res = await fetch(url, {
       method: "GET",
@@ -70,51 +107,245 @@ async function executeBrowserGet(
       headers,
     });
     const text = await res.text();
-    return { ok: res.ok, status: res.status, text };
+    return {
+      ok: res.ok,
+      status: res.status,
+      text,
+      contentType: res.headers.get("content-type"),
+      cfMitigated: res.headers.get("cf-mitigated"),
+    };
   }, fullUrl);
 }
 
-export async function tfcApiGetJson<T = unknown>(apiPath: string): Promise<T> {
-  assertReadOnlyApiPath(apiPath);
-  const fullUrl = `${TFC_BASE_URL}${apiPath.startsWith("/") ? apiPath : `/${apiPath}`}`;
+export interface TfcApiGetOptions {
+  pacing?: TfcPacingOptions;
+  page?: Page;
+}
 
-  return withBrowserPageLock(async () => {
-    const page = await getTfcPage(TFC_DASHBOARD_URL);
-    const auth = await ensureAuthenticated(page);
-    if (!auth.signedIn) {
-      throw new Error(
-        auth.hint ?? "Not signed in to groups.tfctours.com. Run `npm run login` first.",
-      );
+function assertResponseSafeFromBreaker(
+  result: BrowserGetResponse,
+  apiPath: string,
+  pacing?: TfcPacingOptions,
+  afterRefresh = false,
+): void {
+  const suffix = afterRefresh ? " after session refresh" : "";
+  if (isTfcCircuitBreakerStatus(result.status)) {
+    const state = tripTfcCircuitBreaker({
+      status: result.status,
+      reason: `TFC API GET ${apiPath} returned HTTP ${result.status}${suffix}`,
+      cooldownFilePath: pacing?.cooldownFilePath,
+      nowFn: pacing?.nowFn,
+    });
+    throw new TfcCooldownError({
+      status: state.status,
+      reason: state.reason,
+      cooldownUntilIso: state.cooldownUntilIso,
+    });
+  }
+
+  const challengeReason = detectTfcChallengeBody(
+    result.text,
+    result.contentType ?? null,
+    result.cfMitigated ?? null,
+  );
+  if (challengeReason) {
+    const state = tripTfcCircuitBreaker({
+      status: "challenge",
+      reason: `TFC API GET ${apiPath}${suffix}: ${challengeReason}`,
+      cooldownFilePath: pacing?.cooldownFilePath,
+      nowFn: pacing?.nowFn,
+    });
+    throw new TfcCooldownError({
+      status: state.status,
+      reason: state.reason,
+      cooldownUntilIso: state.cooldownUntilIso,
+    });
+  }
+}
+
+export function createTfcUnauthorizedRefreshHandler(
+  page: Page,
+  pacing?: TfcPacingOptions,
+): () => Promise<boolean> {
+  return async (): Promise<boolean> => {
+    const cooldownKey = resolve(
+      pacing?.cooldownFilePath ?? defaultTfcCooldownFilePath(),
+    );
+    const nowMs = (pacing?.nowFn ?? Date.now)();
+    const prevAttemptMs = recentRefreshWindowByKey.get(cooldownKey);
+    if (prevAttemptMs !== undefined && nowMs - prevAttemptMs < 120_000) {
+      const state = tripTfcCircuitBreaker({
+        status: 401,
+        reason: "Repeated 401 Unauthorized responses within 120s window",
+        cooldownFilePath: pacing?.cooldownFilePath,
+        nowFn: pacing?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    recentRefreshWindowByKey.set(cooldownKey, nowMs);
+
+    await page
+      .evaluate(() => {
+        const keys = [
+          "frontend_token",
+          "token",
+          "accessToken",
+          "authToken",
+        ];
+        for (const k of keys) {
+          localStorage.removeItem(k);
+          sessionStorage.removeItem(k);
+        }
+      })
+      .catch(() => undefined);
+
+    await waitForTfcPacingSlot(pacing);
+    const loginResp = await page.goto(TFC_LOGIN_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: 30_000,
+    });
+    if (loginResp && isTfcCircuitBreakerStatus(loginResp.status())) {
+      const state = tripTfcCircuitBreaker({
+        status: loginResp.status(),
+        reason: `TFC login navigation returned HTTP ${loginResp.status()}`,
+        cooldownFilePath: pacing?.cooldownFilePath,
+        nowFn: pacing?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    const html = await page.content().catch(() => "");
+    const loginChallenge = detectTfcChallengeBody(
+      html,
+      loginResp?.headers?.()["content-type"] ?? null,
+      loginResp?.headers?.()["cf-mitigated"] ?? null,
+    );
+    if (loginChallenge) {
+      const state = tripTfcCircuitBreaker({
+        status: "challenge",
+        reason: `TFC login navigation: ${loginChallenge}`,
+        cooldownFilePath: pacing?.cooldownFilePath,
+        nowFn: pacing?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
     }
 
-    let result = await executeBrowserGet(page, fullUrl);
+    const reauth = await ensureAuthenticated(page, pacing);
+    if (!reauth.signedIn) {
+      assertTfcCircuitClosed(pacing);
+      const state = tripTfcCircuitBreaker({
+        status: 401,
+        reason:
+          reauth.hint ??
+          "TFC session refresh could not re-authenticate; halting login retries.",
+        cooldownFilePath: pacing?.cooldownFilePath,
+        nowFn: pacing?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    return true;
+  };
+}
 
-    // Single-attempt 401 auto-recovery: if frontend_token expired mid-day, clear it, re-authenticate once, and retry.
-    if (result.status === 401) {
-      logger.warn("TFC API returned 401; attempting single session refresh", { apiPath });
-      await page
-        .evaluate(() => {
-          localStorage.removeItem("frontend_token");
-          localStorage.removeItem("token");
-        })
-        .catch(() => undefined);
-      await page.goto(TFC_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-      const reauth = await ensureAuthenticated(page);
-      if (reauth.signedIn) {
-        result = await executeBrowserGet(page, fullUrl);
+/**
+ * Executes a single paced, circuit-guarded read-only GET inside an already-acquired `withBrowserPageLock`.
+ */
+export async function tfcApiGetJsonLocked<T = unknown>(
+  page: Page,
+  apiPath: string,
+  options?: {
+    pacing?: TfcPacingOptions;
+    onUnauthorizedRefresh?: () => Promise<boolean>;
+  },
+): Promise<T> {
+  assertReadOnlyApiPath(apiPath);
+  assertTfcCircuitClosed(options?.pacing);
+
+  const fullUrl = `${TFC_BASE_URL}${apiPath.startsWith("/") ? apiPath : `/${apiPath}`}`;
+  await waitForTfcPacingSlot(options?.pacing);
+  let result = await executeBrowserGet(page, fullUrl);
+
+  assertResponseSafeFromBreaker(result, apiPath, options?.pacing, false);
+
+  // Single-attempt 401 auto-recovery: if token expired, clear all 6 keys, re-authenticate once, and retry.
+  if (result.status === 401 && options?.onUnauthorizedRefresh) {
+    logger.warn("TFC API returned 401; attempting single session refresh", {
+      apiPath,
+    });
+    const refreshed = await options.onUnauthorizedRefresh();
+    if (refreshed) {
+      await waitForTfcPacingSlot(options?.pacing);
+      result = await executeBrowserGet(page, fullUrl);
+      assertResponseSafeFromBreaker(result, apiPath, options?.pacing, true);
+      if (result.status === 401) {
+        const state = tripTfcCircuitBreaker({
+          status: 401,
+          reason: `TFC API GET ${apiPath} still returned HTTP 401 after session refresh`,
+          cooldownFilePath: options?.pacing?.cooldownFilePath,
+          nowFn: options?.pacing?.nowFn,
+        });
+        throw new TfcCooldownError({
+          status: state.status,
+          reason: state.reason,
+          cooldownUntilIso: state.cooldownUntilIso,
+        });
       }
     }
+  }
 
-    if (!result.ok) {
-      logger.warn("TFC read-only API call failed", {
-        apiPath,
-        status: result.status,
-      });
+  if (!result.ok) {
+    logger.warn("TFC read-only API call failed", {
+      apiPath,
+      status: result.status,
+    });
+    throw new Error(
+      `TFC API GET ${apiPath} failed with HTTP ${result.status}.`,
+    );
+  }
+
+  return JSON.parse(result.text) as T;
+}
+
+export async function tfcApiGetJson<T = unknown>(
+  apiPath: string,
+  options?: TfcApiGetOptions,
+): Promise<T> {
+  assertReadOnlyApiPath(apiPath);
+  assertTfcCircuitClosed(options?.pacing);
+
+  return withBrowserPageLock(async () => {
+    assertTfcCircuitClosed(options?.pacing);
+    const page = options?.page ?? (await getTfcPage(TFC_DASHBOARD_URL));
+    const auth = await ensureAuthenticated(page, options?.pacing);
+    if (!auth.signedIn) {
+      assertTfcCircuitClosed(options?.pacing);
       throw new Error(
-        `TFC API GET ${apiPath} failed with HTTP ${result.status}.`,
+        auth.hint ??
+          "Not signed in to groups.tfctours.com. Run `npm run login` first.",
       );
     }
 
-    return JSON.parse(result.text) as T;
+    return tfcApiGetJsonLocked<T>(page, apiPath, {
+      pacing: options?.pacing,
+      onUnauthorizedRefresh: createTfcUnauthorizedRefreshHandler(
+        page,
+        options?.pacing,
+      ),
+    });
   });
 }

@@ -1,4 +1,7 @@
+import { logger } from "../logger.js";
 import type { CanonicalRoomType } from "./aliases.js";
+
+export const DEFAULT_INFANT_RETAIL_MARKUP_PKR = 2_500;
 
 export interface MarkupOptions {
   markupPkr?: number;
@@ -32,6 +35,9 @@ export interface FamilyPricingBreakdown {
   infantUnitNetPkr: number | null;
   totalNetPkr: number | null;
   totalRetailPkr: number | null;
+  confirmedBaseNetPkr: number | null;
+  confirmedBaseTotalPkr: number | null;
+  allComponentsConfirmed: boolean;
   hasOnRequestComponents: boolean;
   onRequestNotes: string[];
 }
@@ -94,8 +100,38 @@ export function normalizeTfcNetPkr(
     incentivePkr && Number.isFinite(incentivePkr) && incentivePkr > 0
       ? incentivePkr
       : 0;
+  if (inc >= sellingPkr) {
+    logger.warn("TFC package incentive meets or exceeds selling price", {
+      sellingPkr,
+      incentivePkr: inc,
+    });
+    return null;
+  }
   const net = Math.round(sellingPkr - inc);
   return net > 0 ? net : null;
+}
+
+export function computeInfantRetailPkr(
+  infantNetPkr: number | null | undefined,
+  options: MarkupOptions = {},
+): number | null {
+  if (
+    infantNetPkr === null ||
+    infantNetPkr === undefined ||
+    !Number.isFinite(infantNetPkr) ||
+    infantNetPkr <= 0
+  ) {
+    return null;
+  }
+  const roundedNet = Math.round(infantNetPkr);
+  const pctAdd =
+    options.markupPercent && options.markupPercent > 0
+      ? Math.round((roundedNet * options.markupPercent) / 100)
+      : 0;
+  const flatAdd =
+    options.markupPkr && options.markupPkr > 0 ? Math.round(options.markupPkr) : 0;
+  const effectiveAdd = Math.max(DEFAULT_INFANT_RETAIL_MARKUP_PKR, pctAdd + flatAdd);
+  return roundedNet + effectiveAdd;
 }
 
 /**
@@ -143,15 +179,18 @@ export function computeFamilyPricing(params: {
     }
   }
 
+  const infantRetail = computeInfantRetailPkr(params.infantNetPkr, markup);
+
   if (party.infants > 0) {
-    if (infantTier.onRequest || infantTier.tfcNetPkr === null || infantTier.retailPkr === null) {
+    if (infantTier.onRequest || infantTier.tfcNetPkr === null || infantRetail === null) {
       notes.push("Infant fare is On Request / TBC");
     } else {
       totalNet += party.infants * infantTier.tfcNetPkr;
-      totalRetail += party.infants * infantTier.retailPkr;
+      totalRetail += party.infants * infantRetail;
     }
   }
 
+  const hasOnRequestComponents = notes.length > 0;
   return {
     roomType,
     billableSeats,
@@ -161,7 +200,10 @@ export function computeFamilyPricing(params: {
     infantUnitNetPkr: infantTier.tfcNetPkr,
     totalNetPkr: missingCore ? null : totalNet,
     totalRetailPkr: missingCore ? null : totalRetail,
-    hasOnRequestComponents: notes.length > 0,
+    confirmedBaseNetPkr: missingCore ? null : totalNet,
+    confirmedBaseTotalPkr: missingCore ? null : totalRetail,
+    allComponentsConfirmed: !missingCore && !hasOnRequestComponents,
+    hasOnRequestComponents,
     onRequestNotes: notes,
   };
 }
@@ -238,8 +280,33 @@ export function isShuttleHotel(name: string, distanceMeters: number | null): boo
 
 export function parseSingleBaggageKg(raw: string | null | undefined): number | null {
   if (!raw) return null;
-  const m = raw.match(/(\d{2})/);
-  return m?.[1] ? Number(m[1]) : null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const pcMatches = [...trimmed.matchAll(/(\d+)\s*PC\s*[x×*]\s*(\d+)/gi)];
+  if (pcMatches.length > 0) {
+    const first = pcMatches[0];
+    if (first?.[1] && first?.[2]) {
+      const total = Number(first[1]) * Number(first[2]);
+      return Number.isFinite(total) && total > 0 ? total : null;
+    }
+  }
+
+  const plusNums = trimmed
+    .split(/\s*\+\s*/)
+    .flatMap((part) => [...part.matchAll(/(?<!\d)(\d+)(?!\d)/g)].map((m) => Number(m[1])))
+    .filter((n) => Number.isFinite(n));
+  if (plusNums.length > 0) {
+    const checkedPieces = plusNums.filter((n) => n >= 15);
+    if (checkedPieces.length > 0) {
+      return checkedPieces.reduce((sum, n) => sum + n, 0);
+    }
+  }
+
+  const fallback = trimmed.match(/(?<!\d)(\d{2,3})(?!\d)/);
+  if (!fallback?.[1]) return null;
+  const val = Number(fallback[1]);
+  return Number.isFinite(val) && val >= 10 ? val : null;
 }
 
 export function classifyTimeWindow(timeStr: string | null | undefined): TimeWindow | null {

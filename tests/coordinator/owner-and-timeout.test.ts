@@ -40,7 +40,8 @@ describe("Coordinator Single-Owner Election & Timeout Shield (Spec 0001)", () =>
       package_vs_diy: async () => ({}),
       bookings_list: async () => ({ readOnly: true }),
       format_quote: async () => ({ whatsappQuote: "" }),
-      export_alramlah: async () => ({ schemaVersion: "al-ramlah-studio/v1" }),
+      export_alramlah: async () => ({ schemaVersion: "al-ramlah-vendor-sync/v2", vendor: "tfctours", packages: [], tickets: [] }),
+      push_alramlah: async (args) => ({ ok: true, status: 200, dryRun: args.dryRun ?? false }),
     };
 
     const owner = await startCoordinatorServer(stubCore, {
@@ -75,6 +76,9 @@ describe("Coordinator Single-Owner Election & Timeout Shield (Spec 0001)", () =>
     const remote = new RemoteCore(owner.port, tokenFile);
     const result = await remote.status({ detailed: false });
     expect(result).toEqual({ ok: true, detailed: false });
+
+    const pushResult = await remote.push_alramlah({ dryRun: true });
+    expect(pushResult).toEqual({ ok: true, status: 200, dryRun: true });
   });
 
   it("covers: AC-2 — hands off slow calls as task_id before timeout and collects result via waitForTasks", async () => {

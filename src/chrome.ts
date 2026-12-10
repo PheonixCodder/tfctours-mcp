@@ -3,6 +3,15 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { HOME_DIR, chromeExecutable } from "./platform.js";
+import {
+  TfcCooldownError,
+  assertTfcCircuitClosed,
+  detectTfcChallengeBody,
+  isTfcCircuitBreakerStatus,
+  tripTfcCircuitBreaker,
+  waitForTfcPacingSlot,
+} from "./site/pacing.js";
+import { assertReadOnlyUrl } from "./site/selectors.js";
 
 export const TFC_BASE_URL = "https://groups.tfctours.com";
 export const TFC_LOGIN_URL = `${TFC_BASE_URL}/auth/login`;
@@ -111,6 +120,9 @@ export async function getBrowser(initialUrl?: string): Promise<Browser> {
 export async function getTfcPage(
   targetUrl: string = TFC_DASHBOARD_URL,
 ): Promise<Page> {
+  assertReadOnlyUrl(targetUrl);
+  assertTfcCircuitClosed();
+
   let b = await getBrowser(targetUrl);
   let context = b.contexts()[0];
   if (!context) {
@@ -128,16 +140,49 @@ export async function getTfcPage(
     .find((p) => !p.isClosed() && TFC_HOST_RE.test(p.url()));
   if (existing) return existing;
 
-  const anyOpenTab = context.pages().find((p) => !p.isClosed());
-  if (anyOpenTab && anyOpenTab.url() === "about:blank") {
-    await anyOpenTab.goto(targetUrl, {
+  const navigateWithGuards = async (page: Page): Promise<Page> => {
+    assertTfcCircuitClosed();
+    await waitForTfcPacingSlot();
+    const resp = await page.goto(targetUrl, {
       waitUntil: "domcontentloaded",
       timeout: 30_000,
     });
-    return anyOpenTab;
+    if (resp && isTfcCircuitBreakerStatus(resp.status())) {
+      const state = tripTfcCircuitBreaker({
+        status: resp.status(),
+        reason: `TFC navigation to ${targetUrl} returned HTTP ${resp.status()}`,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    const html = await page.content().catch(() => "");
+    const challenge = detectTfcChallengeBody(
+      html,
+      resp?.headers()["content-type"] ?? null,
+      resp?.headers()["cf-mitigated"] ?? null,
+    );
+    if (challenge) {
+      const state = tripTfcCircuitBreaker({
+        status: "challenge",
+        reason: `${challenge} on ${targetUrl}`,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    return page;
+  };
+
+  const anyOpenTab = context.pages().find((p) => !p.isClosed());
+  if (anyOpenTab && anyOpenTab.url() === "about:blank") {
+    return navigateWithGuards(anyOpenTab);
   }
 
   const page = await context.newPage();
-  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-  return page;
+  return navigateWithGuards(page);
 }

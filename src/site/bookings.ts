@@ -1,6 +1,7 @@
 import { TFC_BASE_URL } from "../chrome.js";
 import { formatPktTimestamp } from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
+import { TfcCooldownError } from "./pacing.js";
 
 export type BookingScope =
   | "all"
@@ -12,6 +13,24 @@ export type BookingScope =
 
 export type BookingStatusFilter = "all" | "on hold" | "confirmed" | "cancelled";
 
+async function safeBookingFetch<T>(
+  apiPath: string,
+  fallback: T,
+): Promise<T> {
+  try {
+    return await tfcApiGetJson<T>(apiPath);
+  } catch (err: unknown) {
+    if (err instanceof TfcCooldownError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (
+      /not signed in|unauthoriz|\bHTTP 401\b|\b401\b/i.test(message)
+    ) {
+      throw err;
+    }
+    return fallback;
+  }
+}
+
 export async function listReadOnlyBookings(input: {
   scope?: BookingScope;
   status?: BookingStatusFilter;
@@ -20,24 +39,45 @@ export async function listReadOnlyBookings(input: {
   const status = input.status ?? "all";
   const statusParam = status === "all" ? "" : `&status=${encodeURIComponent(status)}`;
 
-  const [counts, flights, groups, umrah, umrahCalc, tourCalc] = await Promise.all([
-    tfcApiGetJson<{ data?: Record<string, unknown> }>("/api/bookings/my-counts").catch(() => ({ data: {} })),
+  const counts = await safeBookingFetch<{ data?: Record<string, unknown> }>(
+    "/api/bookings/my-counts",
+    { data: {} },
+  );
+  const flights =
     scope === "all" || scope === "flights"
-      ? tfcApiGetJson<{ data?: unknown[] }>(`/api/flight-search/bookings?limit=1000${statusParam}`).catch(() => ({ data: [] }))
-      : Promise.resolve({ data: [] }),
+      ? await safeBookingFetch<{ data?: unknown[] }>(
+          `/api/flight-search/bookings?limit=1000${statusParam}`,
+          { data: [] },
+        )
+      : { data: [] };
+  const groups =
     scope === "all" || scope === "groups"
-      ? tfcApiGetJson<{ data?: unknown[] }>(`/api/bookings?limit=1000${statusParam}`).catch(() => ({ data: [] }))
-      : Promise.resolve({ data: [] }),
+      ? await safeBookingFetch<{ data?: unknown[] }>(
+          `/api/bookings?limit=1000${statusParam}`,
+          { data: [] },
+        )
+      : { data: [] };
+  const umrah =
     scope === "all" || scope === "umrah"
-      ? tfcApiGetJson<{ data?: unknown[] }>("/api/umrah-bookings/my-bookings").catch(() => ({ data: [] }))
-      : Promise.resolve({ data: [] }),
+      ? await safeBookingFetch<{ data?: unknown[] }>(
+          "/api/umrah-bookings/my-bookings",
+          { data: [] },
+        )
+      : { data: [] };
+  const umrahCalc =
     scope === "all" || scope === "umrah_calculator"
-      ? tfcApiGetJson<{ data?: unknown[] }>("/api/umrah-calculator/user").catch(() => ({ data: [] }))
-      : Promise.resolve({ data: [] }),
+      ? await safeBookingFetch<{ data?: unknown[] }>(
+          "/api/umrah-calculator/user",
+          { data: [] },
+        )
+      : { data: [] };
+  const tourCalc =
     scope === "all" || scope === "tour_calculator"
-      ? tfcApiGetJson<{ data?: unknown[] }>("/api/tour-calculator/user").catch(() => ({ data: [] }))
-      : Promise.resolve({ data: [] }),
-  ]);
+      ? await safeBookingFetch<{ data?: unknown[] }>(
+          "/api/tour-calculator/user",
+          { data: [] },
+        )
+      : { data: [] };
 
   return {
     sourceUrl: `${TFC_BASE_URL}/dashboard/my-bookings`,

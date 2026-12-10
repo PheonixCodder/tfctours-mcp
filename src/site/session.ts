@@ -6,7 +6,6 @@ import {
 } from "../auth-vault.js";
 import {
   CDP_PORT,
-  TFC_BASE_URL,
   TFC_DASHBOARD_URL,
   TFC_LOGIN_URL,
   getTfcPage,
@@ -14,6 +13,21 @@ import {
 } from "../chrome.js";
 import { logger } from "../logger.js";
 import { formatPktTimestamp } from "../platform.js";
+import {
+  createTfcUnauthorizedRefreshHandler,
+  tfcApiGetJsonLocked,
+} from "./api.js";
+import {
+  TfcCooldownError,
+  assertTfcCircuitClosed,
+  detectTfcChallengeBody,
+  isTfcCircuitBreakerStatus,
+  readTfcCooldownState,
+  tripTfcCircuitBreaker,
+  waitForTfcPacingSlot,
+  type TfcCooldownState,
+  type TfcPacingOptions,
+} from "./pacing.js";
 import { TFC_SELECTORS } from "./selectors.js";
 
 export interface TfcSessionState {
@@ -34,6 +48,7 @@ export interface TfcSessionState {
   autoLoginAttempted: boolean;
   cdpPort: number;
   checkedAtPkt: string;
+  cooldown?: TfcCooldownState | null;
   hint?: string;
 }
 
@@ -68,28 +83,45 @@ function parseBalancePkr(balanceText: string | null): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-async function attemptSingleAutoLogin(page: Page): Promise<{
-  attempted: boolean;
-  succeeded: boolean;
-  reason?: string;
-}> {
-  const creds = loadAutoLoginCredentials();
-  if (!creds) {
-    return { attempted: false, succeeded: false, reason: "no_vault" };
-  }
-
-  const challengeVisible = await page
+async function isChallengeVisible(page: Page): Promise<boolean> {
+  const widgetVisible = await page
     .locator(TFC_SELECTORS.login.captchaOr2fa)
     .first()
     .isVisible()
     .catch(() => false);
-  if (challengeVisible) {
+  if (widgetVisible) return true;
+  const contentFn = (page as { content?: () => Promise<string> }).content;
+  if (typeof contentFn !== "function") return false;
+  const html = await contentFn.call(page).catch(() => "");
+  return detectTfcChallengeBody(html) !== null;
+}
+
+async function attemptSingleAutoLogin(
+  page: Page,
+  pacingOptions?: TfcPacingOptions,
+): Promise<{
+  attempted: boolean;
+  succeeded: boolean;
+  reason?: string;
+}> {
+  if (await isChallengeVisible(page)) {
     logger.warn("Auto-login aborted: CAPTCHA or 2FA challenge detected");
+    const state = tripTfcCircuitBreaker({
+      status: "challenge",
+      reason: "CAPTCHA or 2FA challenge detected on groups.tfctours.com",
+      cooldownFilePath: pacingOptions?.cooldownFilePath,
+      nowFn: pacingOptions?.nowFn,
+    });
     return {
-      attempted: true,
+      attempted: hasAutoLoginCredentials(),
       succeeded: false,
-      reason: "CAPTCHA or 2FA challenge detected; sign in manually via `npm run login`.",
+      reason: `CAPTCHA or 2FA challenge detected (60-minute cooldown until ${state.cooldownUntilIso}); sign in manually via \`npm run login\`.`,
     };
+  }
+
+  const creds = loadAutoLoginCredentials();
+  if (!creds) {
+    return { attempted: false, succeeded: false, reason: "no_vault" };
   }
 
   const emailField = page.locator(TFC_SELECTORS.login.emailInput).first();
@@ -127,39 +159,97 @@ async function attemptSingleAutoLogin(page: Page): Promise<{
     .catch(() => undefined);
   await page.waitForTimeout(1_500);
 
-  if (await isSignedOut(page)) {
-    logger.warn("Auto-login did not leave login/public page; aborting without retry", {
-      url: page.url(),
+  if (await isChallengeVisible(page)) {
+    logger.warn("Auto-login encountered post-submit CAPTCHA or 2FA challenge");
+    const state = tripTfcCircuitBreaker({
+      status: "challenge",
+      reason: "CAPTCHA or 2FA challenge appeared after TFC login submission",
+      cooldownFilePath: pacingOptions?.cooldownFilePath,
+      nowFn: pacingOptions?.nowFn,
     });
     return {
       attempted: true,
       succeeded: false,
-      reason:
-        "Auto-login did not complete (check credentials in ~/.tfctours-mcp/.env or sign in manually via `npm run login`).",
+      reason: `CAPTCHA or 2FA challenge detected after login (60-minute cooldown until ${state.cooldownUntilIso}); sign in manually via \`npm run login\`.`,
+    };
+  }
+
+  if (await isSignedOut(page)) {
+    logger.warn("Auto-login did not leave login/public page; tripping cooldown without retry", {
+      url: page.url(),
+    });
+    const state = tripTfcCircuitBreaker({
+      status: 401,
+      reason: "Auto-login did not complete; halting repeat login attempts",
+      cooldownFilePath: pacingOptions?.cooldownFilePath,
+      nowFn: pacingOptions?.nowFn,
+    });
+    return {
+      attempted: true,
+      succeeded: false,
+      reason: `Auto-login did not complete (cooldown active until ${state.cooldownUntilIso}; check credentials in ~/.tfctours-mcp/.env or sign in manually via \`npm run login\`).`,
     };
   }
 
   return { attempted: true, succeeded: true };
 }
 
-export async function ensureAuthenticated(page: Page): Promise<{
+export async function ensureAuthenticated(
+  page: Page,
+  pacingOptions?: TfcPacingOptions,
+): Promise<{
   signedIn: boolean;
   autoLoginAttempted: boolean;
   hint?: string;
 }> {
+  assertTfcCircuitClosed(pacingOptions);
+
   if (!(await isSignedOut(page))) {
     return { signedIn: true, autoLoginAttempted: false };
   }
 
   if (!LOGIN_URL_RE.test(page.url())) {
-    await page.goto(TFC_LOGIN_URL, {
+    await waitForTfcPacingSlot(pacingOptions);
+    const loginResponse = await page.goto(TFC_LOGIN_URL, {
       waitUntil: "domcontentloaded",
       timeout: 30_000,
     });
+    if (loginResponse && isTfcCircuitBreakerStatus(loginResponse.status())) {
+      const state = tripTfcCircuitBreaker({
+        status: loginResponse.status(),
+        reason: `TFC login page returned HTTP ${loginResponse.status()}`,
+        cooldownFilePath: pacingOptions?.cooldownFilePath,
+        nowFn: pacingOptions?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
+    const contentFn = (page as { content?: () => Promise<string> }).content;
+    const html =
+      typeof contentFn === "function"
+        ? await contentFn.call(page).catch(() => "")
+        : "";
+    const challenge = detectTfcChallengeBody(html);
+    if (challenge) {
+      const state = tripTfcCircuitBreaker({
+        status: "challenge",
+        reason: `TFC login page: ${challenge}`,
+        cooldownFilePath: pacingOptions?.cooldownFilePath,
+        nowFn: pacingOptions?.nowFn,
+      });
+      throw new TfcCooldownError({
+        status: state.status,
+        reason: state.reason,
+        cooldownUntilIso: state.cooldownUntilIso,
+      });
+    }
     await page.waitForTimeout(1_000);
   }
 
-  const attempt = await attemptSingleAutoLogin(page);
+  const attempt = await attemptSingleAutoLogin(page, pacingOptions);
   if (attempt.succeeded) {
     return { signedIn: true, autoLoginAttempted: true };
   }
@@ -175,117 +265,187 @@ export async function ensureAuthenticated(page: Page): Promise<{
 
 export async function getTfcSessionState(
   detailed: boolean = true,
+  pacingOptions?: TfcPacingOptions,
 ): Promise<TfcSessionState> {
+  const existingCooldown = readTfcCooldownState(pacingOptions);
+  const hasVault = hasAutoLoginCredentials();
+
+  if (existingCooldown?.active) {
+    return {
+      url: TFC_DASHBOARD_URL,
+      signedIn: false,
+      onDashboard: false,
+      agencyName: null,
+      balanceText: null,
+      balancePkr: null,
+      portalPsfMarginPkr: null,
+      bookingCounts: null,
+      hasAutoLoginVault: hasVault,
+      autoLoginAttempted: false,
+      cdpPort: CDP_PORT,
+      checkedAtPkt: formatPktTimestamp(),
+      cooldown: existingCooldown,
+      hint: `TFC portal circuit breaker is open until ${existingCooldown.cooldownUntilIso} (${String(existingCooldown.status)}: ${existingCooldown.reason}).`,
+    };
+  }
+
   return withBrowserPageLock(async () => {
     const page = await getTfcPage(TFC_DASHBOARD_URL);
-    const auth = await ensureAuthenticated(page);
-    const url = page.url();
-    const hasVault = hasAutoLoginCredentials();
     const checkedAtPkt = formatPktTimestamp();
 
-    if (!auth.signedIn) {
+    try {
+      const auth = await ensureAuthenticated(page, pacingOptions);
+      const url = page.url();
+
+      if (!auth.signedIn) {
+        return {
+          url,
+          signedIn: false,
+          onDashboard: false,
+          agencyName: null,
+          balanceText: null,
+          balancePkr: null,
+          portalPsfMarginPkr: null,
+          bookingCounts: null,
+          hasAutoLoginVault: hasVault,
+          autoLoginAttempted: auth.autoLoginAttempted,
+          cdpPort: CDP_PORT,
+          checkedAtPkt,
+          cooldown: readTfcCooldownState(pacingOptions),
+          hint: auth.hint,
+        };
+      }
+
+      let agencyName: string | null = null;
+      let balanceText: string | null = null;
+      let balancePkr: number | null = null;
+      let portalPsfMarginPkr: number | null = null;
+      let bookingCounts: TfcSessionState["bookingCounts"] = null;
+
+      let profileAuthFailed = false;
+      const onUnauthorizedRefresh = createTfcUnauthorizedRefreshHandler(
+        page,
+        pacingOptions,
+      );
+
+      if (detailed) {
+        const safeGet = async (
+          apiPath: string,
+        ): Promise<Record<string, unknown> | null> => {
+          try {
+            return await tfcApiGetJsonLocked<Record<string, unknown>>(
+              page,
+              apiPath,
+              { pacing: pacingOptions, onUnauthorizedRefresh },
+            );
+          } catch (err: unknown) {
+            if (err instanceof TfcCooldownError) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (
+              apiPath === "/api/auth/profile" &&
+              /\b401\b|unauthoriz|not signed in/i.test(msg)
+            ) {
+              profileAuthFailed = true;
+            }
+            return null;
+          }
+        };
+
+        const profile = await safeGet("/api/auth/profile");
+        if (profileAuthFailed) {
+          return {
+            url,
+            signedIn: false,
+            onDashboard: false,
+            agencyName: null,
+            balanceText: null,
+            balancePkr: null,
+            portalPsfMarginPkr: null,
+            bookingCounts: null,
+            hasAutoLoginVault: hasVault,
+            autoLoginAttempted: auth.autoLoginAttempted,
+            cdpPort: CDP_PORT,
+            checkedAtPkt,
+            cooldown: readTfcCooldownState(pacingOptions),
+            hint: "TFC session returned 401 Unauthorized on /api/auth/profile; run `npm run login` to re-authenticate.",
+          };
+        }
+        const ledger = await safeGet("/api/payment/ledger/me");
+        const counts = await safeGet("/api/bookings/my-counts");
+        const margin = await safeGet("/api/sector/getMargin");
+
+        const profileData = profile?.data as Record<string, unknown> | undefined;
+        if (profileData) {
+          agencyName =
+            (typeof profileData.companyName === "string" && profileData.companyName) ||
+            (typeof profileData.name === "string" && profileData.name) ||
+            null;
+        }
+
+        const closing = ledger?.closingBalance;
+        if (typeof closing === "number" && Number.isFinite(closing)) {
+          balancePkr = closing;
+          balanceText = `Balance: ${closing.toLocaleString("en-US")} PKR`;
+        } else {
+          const bodyText = await page
+            .evaluate(() => document.body?.innerText ?? "")
+            .catch(() => "");
+          const m = bodyText.match(TFC_SELECTORS.dashboard.balanceText);
+          balanceText = m ? m[0].replace(/\s+/g, " ").trim() : null;
+          balancePkr = parseBalancePkr(balanceText);
+        }
+
+        const countsData = counts?.data as Record<string, unknown> | undefined;
+        if (countsData) {
+          bookingCounts = {
+            confirmed: Number(countsData.confirmed ?? 0),
+            hold: Number(countsData.hold ?? 0),
+            cancelled: Number(countsData.cancelled ?? 0),
+            total: Number(countsData.total ?? 0),
+          };
+        }
+
+        const marginData = margin?.data as Record<string, unknown> | undefined;
+        if (marginData && typeof marginData.value === "number") {
+          portalPsfMarginPkr = marginData.value;
+        }
+      }
+
       return {
         url,
-        signedIn: false,
-        onDashboard: false,
-        agencyName: null,
-        balanceText: null,
-        balancePkr: null,
-        portalPsfMarginPkr: null,
-        bookingCounts: null,
+        signedIn: true,
+        onDashboard: /\/dashboard(\b|\/|\?|$)/i.test(url),
+        agencyName,
+        balanceText,
+        balancePkr,
+        portalPsfMarginPkr,
+        bookingCounts,
         hasAutoLoginVault: hasVault,
         autoLoginAttempted: auth.autoLoginAttempted,
         cdpPort: CDP_PORT,
         checkedAtPkt,
-        hint: auth.hint,
+        cooldown: readTfcCooldownState(pacingOptions),
       };
-    }
-
-    let agencyName: string | null = null;
-    let balanceText: string | null = null;
-    let balancePkr: number | null = null;
-    let portalPsfMarginPkr: number | null = null;
-    let bookingCounts: TfcSessionState["bookingCounts"] = null;
-
-    if (detailed) {
-      const apiMeta = await page
-        .evaluate(async (baseUrl: string) => {
-          const token =
-            localStorage.getItem("frontend_token") ??
-            localStorage.getItem("token") ??
-            null;
-          const headers: Record<string, string> = { accept: "application/json" };
-          if (token) headers.authorization = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
-
-          const safeJson = async (path: string) => {
-            try {
-              const r = await fetch(`${baseUrl}${path}`, { credentials: "include", headers });
-              return r.ok ? ((await r.json()) as Record<string, unknown>) : null;
-            } catch {
-              return null;
-            }
-          };
-
-          const [profile, ledger, counts, margin] = await Promise.all([
-            safeJson("/api/auth/profile"),
-            safeJson("/api/payment/ledger/me"),
-            safeJson("/api/bookings/my-counts"),
-            safeJson("/api/sector/getMargin"),
-          ]);
-          return { profile, ledger, counts, margin };
-        }, TFC_BASE_URL)
-        .catch(() => null);
-
-      const profileData = apiMeta?.profile?.data as Record<string, unknown> | undefined;
-      if (profileData) {
-        agencyName =
-          (typeof profileData.companyName === "string" && profileData.companyName) ||
-          (typeof profileData.name === "string" && profileData.name) ||
-          null;
-      }
-
-      const closing = apiMeta?.ledger?.closingBalance;
-      if (typeof closing === "number" && Number.isFinite(closing)) {
-        balancePkr = closing;
-        balanceText = `Balance: ${closing.toLocaleString("en-US")} PKR`;
-      } else {
-        const bodyText = await page
-          .evaluate(() => document.body?.innerText ?? "")
-          .catch(() => "");
-        const m = bodyText.match(TFC_SELECTORS.dashboard.balanceText);
-        balanceText = m ? m[0].replace(/\s+/g, " ").trim() : null;
-        balancePkr = parseBalancePkr(balanceText);
-      }
-
-      const countsData = apiMeta?.counts?.data as Record<string, unknown> | undefined;
-      if (countsData) {
-        bookingCounts = {
-          confirmed: Number(countsData.confirmed ?? 0),
-          hold: Number(countsData.hold ?? 0),
-          cancelled: Number(countsData.cancelled ?? 0),
-          total: Number(countsData.total ?? 0),
+    } catch (err: unknown) {
+      if (err instanceof TfcCooldownError) {
+        return {
+          url: page.url(),
+          signedIn: false,
+          onDashboard: false,
+          agencyName: null,
+          balanceText: null,
+          balancePkr: null,
+          portalPsfMarginPkr: null,
+          bookingCounts: null,
+          hasAutoLoginVault: hasVault,
+          autoLoginAttempted: false,
+          cdpPort: CDP_PORT,
+          checkedAtPkt,
+          cooldown: readTfcCooldownState(pacingOptions),
+          hint: err.message,
         };
       }
-
-      const marginData = apiMeta?.margin?.data as Record<string, unknown> | undefined;
-      if (marginData && typeof marginData.value === "number") {
-        portalPsfMarginPkr = marginData.value;
-      }
+      throw err;
     }
-
-    return {
-      url,
-      signedIn: true,
-      onDashboard: /\/dashboard(\b|\/|\?|$)/i.test(url),
-      agencyName,
-      balanceText,
-      balancePkr,
-      portalPsfMarginPkr,
-      bookingCounts,
-      hasAutoLoginVault: hasVault,
-      autoLoginAttempted: auth.autoLoginAttempted,
-      cdpPort: CDP_PORT,
-      checkedAtPkt,
-    };
   });
 }

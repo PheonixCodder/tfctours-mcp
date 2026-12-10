@@ -1,8 +1,15 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { loadAlRamlahSyncConfig } from "./auth-vault.js";
 import { normalizeRoomType, type CanonicalRoomType } from "./domain/aliases.js";
-import { buildAlRamlahStudioExport } from "./formatters/alramlah-studio.js";
+import { type NormalizedUmrahPackage } from "./domain/ranking.js";
+import {
+  buildAlRamlahVendorSyncV2,
+  pushAlRamlahVendorSync,
+  validateAlRamlahSyncUrl,
+  type AlRamlahVendorSyncPayloadV2,
+} from "./formatters/alramlah-studio.js";
 import {
   formatAlRamlahTicketWhatsAppQuote,
   formatAlRamlahWhatsAppQuote,
@@ -13,22 +20,78 @@ import {
   calculateTourCost,
   calculateUmrahLandCost,
   comparePackageVsDiy,
+  fetchCalculatorCatalogs,
   getCalculatorCatalog,
 } from "./site/calculators.js";
 import { searchLiveFlights } from "./site/flights.js";
 import {
   compareUmrahPackages,
+  fetchRawUmrahPackages,
   getInventorySummary,
   getUmrahPackageDetails,
+  isPublicUmrahPackage,
+  normalizeRawPackage,
   searchUmrahPackages,
 } from "./site/packages.js";
 import { getTfcSessionState } from "./site/session.js";
-import { getGroupTicketsByIds, searchGroupTickets } from "./site/tickets.js";
+import {
+  fetchRawOwnGroupTickets,
+  getGroupTicketsByIds,
+  searchGroupTickets,
+  type NormalizedGroupTicket,
+} from "./site/tickets.js";
 
 const roomAllocationSchema = z.object({
   roomType: z.string().min(1),
   persons: z.number().int().min(1),
 });
+
+const vendorSyncSharedShape = {
+  packageIds: z
+    .array(z.string().min(1))
+    .max(5000)
+    .optional()
+    .describe("Optional package IDs or names; when omitted and includePackages is true, exports all live TFC Umrah packages."),
+  includePackages: z
+    .boolean()
+    .optional()
+    .describe("Include Full Umrah Packages in packages[] (default true)."),
+  groupByFlightMatrix: z
+    .boolean()
+    .optional()
+    .describe("Group packages by flightGroupKey with vendorExternalRef = flightGroupKey and hotelOptions[] (default true)."),
+  includeCalculatorCatalog: z
+    .boolean()
+    .optional()
+    .describe("When true, include TFC's Umrah Calculator catalog (active Makkah/Madinah hotels, Umrah visas, and active transport route rates) in calculatorCatalog."),
+  ticketIds: z
+    .array(z.string().min(1))
+    .max(5000)
+    .optional()
+    .describe("Optional specific group ticket IDs (e.g. 'tfc-own:...', 'mct:12116', 'al-haider:3405')."),
+  ticketCategory: z
+    .string()
+    .optional()
+    .describe("Ticket category filter when including tickets: ALL, UMRAH, KSA, UAE, KUWAIT, OMAN, BAHRAIN."),
+  ticketOrigin: z.string().optional().describe("Optional ticket origin airport filter (e.g. LHE, ISB)."),
+  ticketDestination: z.string().optional().describe("Optional ticket destination airport filter (e.g. JED, RUH, DXB)."),
+  ticketAirline: z.string().optional().describe("Optional ticket airline filter."),
+  ticketDateFrom: z.string().optional().describe("Optional earliest ticket departure date YYYY-MM-DD."),
+  ticketDateTo: z.string().optional().describe("Optional latest ticket departure date YYYY-MM-DD."),
+  ticketMinSeats: z.number().int().min(1).optional().describe("Minimum seats available for synced tickets."),
+  ticketOwnGroupsOnly: z
+    .boolean()
+    .optional()
+    .describe("When true, include only TFC own group ticket blocks (tfc-own)."),
+  ticketLimit: z
+    .number()
+    .int()
+    .min(0)
+    .max(10000)
+    .optional()
+    .describe("Max tickets to include (0 = all matching tickets, up to 10000)."),
+  refresh: z.boolean().optional().describe("Bypass 180s TFC cache and fetch live inventory."),
+};
 
 export const shapes = {
   status: {
@@ -144,7 +207,7 @@ export const shapes = {
     roundTripOnly: z.boolean().optional(),
     markupPkr: z.number().min(0).optional(),
     markupPercent: z.number().min(0).max(100).optional(),
-    limit: z.number().int().min(0).max(200).optional(),
+    limit: z.number().int().min(0).max(10000).optional(),
     refresh: z.boolean().optional(),
   },
   flights_search: {
@@ -225,11 +288,30 @@ export const shapes = {
     refresh: z.boolean().optional(),
   },
   export_alramlah: {
-    packageIds: z.array(z.string().min(1)).min(1).max(10),
+    ...vendorSyncSharedShape,
+    includeTickets: z
+      .boolean()
+      .optional()
+      .describe("When true (or when ticket filters are provided), also include group tickets across tfc-own/mct/al-haider in tickets[] (default false)."),
     markupPkr: z.number().min(0).optional(),
     markupPercent: z.number().min(0).max(100).optional(),
-    saveToFile: z.boolean().default(false).describe("When true, saves JSON to ~/.tfctours-mcp/exports/."),
-    refresh: z.boolean().optional(),
+    saveToFile: z.boolean().optional().describe("When true, saves JSON to ~/.tfctours-mcp/exports/ (default false)."),
+  },
+  push_alramlah: {
+    ...vendorSyncSharedShape,
+    includeTickets: z
+      .boolean()
+      .optional()
+      .describe("Include group tickets across tfc-own/mct/al-haider in tickets[] (default true)."),
+    syncUrl: z
+      .string()
+      .url()
+      .optional()
+      .describe("Optional override Al Ramlah sync endpoint URL (strictly allowlisted to localhost, 127.0.0.1, or https://alramlahtravels.com)."),
+    dryRun: z
+      .boolean()
+      .optional()
+      .describe("When true, builds and validates the v2 payload without sending the HTTP POST (default false)."),
   },
 } as const;
 
@@ -248,6 +330,7 @@ export interface Core {
   bookings_list(args: { scope?: BookingScope; status?: BookingStatusFilter }): Promise<unknown>;
   format_quote(args: z.infer<z.ZodObject<typeof shapes.format_quote>>): Promise<unknown>;
   export_alramlah(args: z.infer<z.ZodObject<typeof shapes.export_alramlah>>): Promise<unknown>;
+  push_alramlah(args: z.infer<z.ZodObject<typeof shapes.push_alramlah>>): Promise<unknown>;
 }
 
 export class LocalCore implements Core {
@@ -356,21 +439,154 @@ export class LocalCore implements Core {
     };
   }
 
-  async export_alramlah(args: z.infer<z.ZodObject<typeof shapes.export_alramlah>>) {
-    const compared = await compareUmrahPackages(
-      args.packageIds,
-      { markupPkr: args.markupPkr, markupPercent: args.markupPercent },
-      undefined,
-      undefined,
-      args.refresh ?? false,
+  private async buildVendorSyncPayload(
+    args: z.infer<z.ZodObject<typeof vendorSyncSharedShape>> & {
+      includeTickets: boolean;
+    },
+  ): Promise<AlRamlahVendorSyncPayloadV2> {
+    const refresh = args.refresh ?? false;
+    let packages: NormalizedUmrahPackage[] = [];
+    let ownTicketSeatsById: Map<string, number> | undefined;
+
+    const wantPackages =
+      (args.packageIds && args.packageIds.length > 0) ||
+      args.includePackages !== false;
+
+    if (wantPackages) {
+      const ownGroups = await fetchRawOwnGroupTickets(refresh);
+      ownTicketSeatsById = new Map<string, number>();
+      for (const og of ownGroups) {
+        const liveSeats = Math.max(
+          0,
+          Math.round(og.totalSeatsAfterPartial ?? og.totalSeats),
+        );
+        ownTicketSeatsById.set(og._id, liveSeats);
+      }
+
+      const { items } = await fetchRawUmrahPackages(refresh);
+      const publicItems = items.filter(isPublicUmrahPackage);
+      const normalized = publicItems.map((item) =>
+        normalizeRawPackage(item, {}, undefined, undefined, undefined, ownTicketSeatsById),
+      );
+
+      if (args.packageIds && args.packageIds.length > 0) {
+        const byKey = new Map<string, NormalizedUmrahPackage>();
+        for (const pkg of normalized) {
+          const idKey = pkg.id.toLowerCase();
+          const nameKey = pkg.packageName.toLowerCase();
+          if (!byKey.has(idKey)) byKey.set(idKey, pkg);
+          if (!byKey.has(nameKey)) byKey.set(nameKey, pkg);
+        }
+        packages = args.packageIds
+          .map((id) => byKey.get(id.trim().toLowerCase()))
+          .filter((p): p is NormalizedUmrahPackage => Boolean(p));
+      } else {
+        packages = normalized;
+      }
+    }
+
+    const hasTicketFilters = Boolean(
+      (args.ticketIds && args.ticketIds.length > 0) ||
+        args.ticketCategory ||
+        args.ticketOrigin ||
+        args.ticketDestination ||
+        args.ticketAirline ||
+        args.ticketDateFrom ||
+        args.ticketDateTo ||
+        args.ticketMinSeats !== undefined ||
+        args.ticketOwnGroupsOnly,
     );
-    const payload = buildAlRamlahStudioExport(compared.packages);
+
+    let tickets: NormalizedGroupTicket[] = [];
+    if (args.includeTickets || hasTicketFilters) {
+      if (args.ticketIds && args.ticketIds.length > 0) {
+        tickets = await getGroupTicketsByIds(args.ticketIds, {}, refresh);
+      } else {
+        const res = await searchGroupTickets({
+          category: args.ticketCategory,
+          origin: args.ticketOrigin,
+          destination: args.ticketDestination,
+          airline: args.ticketAirline,
+          dateFrom: args.ticketDateFrom,
+          dateTo: args.ticketDateTo,
+          minSeats: args.ticketMinSeats,
+          ownGroupsOnly: args.ticketOwnGroupsOnly,
+          limit: args.ticketLimit ?? 0,
+          refresh,
+        });
+        tickets = res.results;
+      }
+    }
+
+    const calculatorCatalog =
+      args.includeCalculatorCatalog === true
+        ? await fetchCalculatorCatalogs(refresh)
+        : undefined;
+
+    return buildAlRamlahVendorSyncV2({
+      packages,
+      tickets,
+      groupByFlightMatrix: args.groupByFlightMatrix ?? true,
+      ...(ownTicketSeatsById ? { ownTicketSeatsById } : {}),
+      ...(calculatorCatalog
+        ? {
+            calculatorCatalog: {
+              hotels: calculatorCatalog.hotels.filter((h) => h.isActive),
+              umrahVisas: calculatorCatalog.umrahVisas,
+              transports: calculatorCatalog.transports.filter(
+                (t) => t.status.toLowerCase() === "active",
+              ),
+            },
+          }
+        : {}),
+    });
+  }
+
+  async export_alramlah(args: z.infer<z.ZodObject<typeof shapes.export_alramlah>>) {
+    const payload = await this.buildVendorSyncPayload({
+      ...args,
+      includeTickets: args.includeTickets ?? false,
+    });
     if (args.saveToFile) {
       mkdirSync(OUTPUT_ROOT, { recursive: true });
-      const filePath = join(OUTPUT_ROOT, `alramlah-studio-${Date.now()}.json`);
+      const filePath = join(OUTPUT_ROOT, `alramlah-vendor-sync-v2-${Date.now()}.json`);
       writeFileSync(filePath, JSON.stringify(payload, null, 2), "utf8");
       return { ...payload, savedFilePath: filePath };
     }
     return payload;
+  }
+
+  async push_alramlah(args: z.infer<z.ZodObject<typeof shapes.push_alramlah>>) {
+    const payload = await this.buildVendorSyncPayload({
+      ...args,
+      includeTickets: args.includeTickets ?? true,
+    });
+    if (args.dryRun) {
+      const cfg = loadAlRamlahSyncConfig();
+      const targetUrl = validateAlRamlahSyncUrl(args.syncUrl ?? cfg.syncUrl);
+      return {
+        ok: true,
+        dryRun: true,
+        syncUrl: targetUrl.toString(),
+        schemaVersion: payload.schemaVersion,
+        vendor: payload.vendor,
+        packagesReady: payload.packages.length,
+        ticketsReady: payload.tickets.length,
+        ...(payload.calculatorCatalog
+          ? {
+              calculatorCatalogReady: {
+                hotels: payload.calculatorCatalog.hotels?.length ?? 0,
+                visas: payload.calculatorCatalog.visas?.length ?? 0,
+                transports: payload.calculatorCatalog.transports?.length ?? 0,
+              },
+            }
+          : {}),
+        payload,
+      };
+    }
+    return pushAlRamlahVendorSync(
+      payload,
+      args.syncUrl ? { syncUrl: args.syncUrl } : undefined,
+    );
   }
 }

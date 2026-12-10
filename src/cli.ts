@@ -1,125 +1,154 @@
 #!/usr/bin/env node
-import { LocalCore } from "./core.js";
+import { LocalCore, type Core } from "./core.js";
+import { ensureCoordinator } from "./server.js";
 import type { BookingScope, BookingStatusFilter } from "./site/bookings.js";
 
-const core = new LocalCore();
 const [, , cmd = "status", ...rest] = process.argv;
 
-function flag(name: string): string | undefined {
-  const idx = rest.indexOf(`--${name}`);
-  return idx >= 0 ? rest[idx + 1] : undefined;
-}
+export async function dispatchCliCommand(
+  core: Core,
+  command: string = cmd,
+  args: string[] = rest,
+): Promise<unknown> {
+  const getFlag = (name: string): string | undefined => {
+    const idx = args.indexOf(`--${name}`);
+    return idx >= 0 ? args[idx + 1] : undefined;
+  };
+  const getNumFlag = (name: string): number | undefined => {
+    const val = getFlag(name);
+    if (val === undefined) return undefined;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const groupByFlightMatrixDefault =
+    !args.includes("--flat") && !args.includes("--no-group-by-flight-matrix");
 
-function numFlag(name: string): number | undefined {
-  const val = flag(name);
-  if (val === undefined) return undefined;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : undefined;
+  switch (command) {
+    case "status":
+      return core.status({ detailed: true });
+    case "inventory":
+      return core.inventory_summary({ refresh: args.includes("--refresh") });
+    case "calc-catalog":
+      return core.calculator_catalog({
+        city: getFlag("city"),
+        refresh: args.includes("--refresh"),
+      });
+    case "packages":
+      return core.packages_search({
+        gateway: getFlag("gateway"),
+        airline: getFlag("airline"),
+        dateFrom: getFlag("from"),
+        dateTo: getFlag("to"),
+        minDays: getNumFlag("min-days"),
+        maxDays: getNumFlag("max-days"),
+        maxBudgetPkr: getNumFlag("max-budget"),
+        maxMakkahDistanceMeters: getNumFlag("max-distance"),
+        excludeShuttle: args.includes("--walking-only"),
+        markupPkr: getNumFlag("markup"),
+        groupByFlight: args.includes("--group-by-flight"),
+        limit: getNumFlag("limit") ?? 10,
+        refresh: args.includes("--refresh"),
+      });
+    case "tickets":
+      return core.group_tickets_search({
+        category: getFlag("category") ?? "ALL",
+        origin: getFlag("origin"),
+        destination: getFlag("destination"),
+        airline: getFlag("airline"),
+        minSeats: getNumFlag("seats"),
+        minBaggageKg: getNumFlag("min-baggage"),
+        ownGroupsOnly: args.includes("--own-only"),
+        maxPricePkr: getNumFlag("max-price"),
+        limit: getNumFlag("limit") ?? 15,
+        refresh: args.includes("--refresh"),
+      });
+    case "umrah-calc":
+      return core.umrah_calculator({
+        adults: getNumFlag("adults") ?? 1,
+        makkahNights: getNumFlag("makkah-nights") ?? 7,
+        madinahNights: getNumFlag("madinah-nights") ?? 7,
+        roomMode: getFlag("room-mode") === "separate" ? "separate" : "sharing",
+        makkahHotelQuery: getFlag("makkah-hotel"),
+        madinahHotelQuery: getFlag("madinah-hotel"),
+        vehicleType: getFlag("vehicle"),
+        markupPkr: getNumFlag("markup"),
+      });
+    case "tour-calc":
+      return core.tour_calculator({
+        country: getFlag("country") ?? "DUBAI",
+        visaDurationDays: getNumFlag("visa-days"),
+        adults: getNumFlag("adults") ?? 1,
+        nights: getNumFlag("nights") ?? 0,
+      });
+    case "vs-diy":
+      return core.package_vs_diy({
+        gateway: getFlag("gateway"),
+        makkahNights: getNumFlag("makkah-nights") ?? 10,
+        madinahNights: getNumFlag("madinah-nights") ?? 10,
+        adults: getNumFlag("adults") ?? 1,
+        roomType: (getFlag("room-type") as "sharing" | "quad" | "triple" | "double" | undefined) ?? "sharing",
+      });
+    case "bookings":
+      return core.bookings_list({
+        scope: (getFlag("scope") as BookingScope | undefined) ?? "all",
+        status: (getFlag("status") as BookingStatusFilter | undefined) ?? "all",
+      });
+    case "quote":
+      return core.format_quote({
+        packageIds: getFlag("packages")?.split(",").filter(Boolean),
+        ticketIds: getFlag("tickets")?.split(",").filter(Boolean),
+        pilgrimName: getFlag("name"),
+        markupPkr: getNumFlag("markup"),
+      });
+    case "export":
+      return core.export_alramlah({
+        packageIds: getFlag("packages")?.split(",").filter(Boolean),
+        includePackages: !args.includes("--no-packages"),
+        groupByFlightMatrix: groupByFlightMatrixDefault,
+        includeCalculatorCatalog: args.includes("--include-calculator-catalog"),
+        includeTickets: args.includes("--include-tickets"),
+        ticketCategory: getFlag("category"),
+        ticketOrigin: getFlag("origin"),
+        ticketDestination: getFlag("destination"),
+        ticketOwnGroupsOnly: args.includes("--own-only"),
+        ticketLimit: getNumFlag("ticket-limit"),
+        saveToFile: args.includes("--save"),
+        refresh: args.includes("--refresh"),
+      });
+    case "push":
+      return core.push_alramlah({
+        packageIds: getFlag("packages")?.split(",").filter(Boolean),
+        includePackages: !args.includes("--no-packages"),
+        groupByFlightMatrix: groupByFlightMatrixDefault,
+        includeCalculatorCatalog: args.includes("--include-calculator-catalog"),
+        includeTickets: !args.includes("--no-tickets"),
+        ticketCategory: getFlag("category"),
+        ticketOrigin: getFlag("origin"),
+        ticketDestination: getFlag("destination"),
+        ticketOwnGroupsOnly: args.includes("--own-only"),
+        ticketLimit: getNumFlag("ticket-limit"),
+        syncUrl: getFlag("sync-url"),
+        dryRun: args.includes("--dry-run"),
+        refresh: args.includes("--refresh"),
+      });
+    default:
+      throw new Error(
+        `Unknown CLI command "${command}". Supported: status | inventory | calc-catalog | packages | tickets | umrah-calc | tour-calc | vs-diy | bookings | quote | export | push`,
+      );
+  }
 }
 
 async function main(): Promise<void> {
-  let out: unknown;
-  switch (cmd) {
-    case "status":
-      out = await core.status({ detailed: true });
-      break;
-    case "inventory":
-      out = await core.inventory_summary({ refresh: rest.includes("--refresh") });
-      break;
-    case "calc-catalog":
-      out = await core.calculator_catalog({
-        city: flag("city"),
-        refresh: rest.includes("--refresh"),
-      });
-      break;
-    case "packages":
-      out = await core.packages_search({
-        gateway: flag("gateway"),
-        airline: flag("airline"),
-        dateFrom: flag("from"),
-        dateTo: flag("to"),
-        minDays: numFlag("min-days"),
-        maxDays: numFlag("max-days"),
-        maxBudgetPkr: numFlag("max-budget"),
-        maxMakkahDistanceMeters: numFlag("max-distance"),
-        excludeShuttle: rest.includes("--walking-only"),
-        markupPkr: numFlag("markup"),
-        groupByFlight: rest.includes("--group-by-flight"),
-        limit: numFlag("limit") ?? 10,
-        refresh: rest.includes("--refresh"),
-      });
-      break;
-    case "tickets":
-      out = await core.group_tickets_search({
-        category: flag("category") ?? "ALL",
-        origin: flag("origin"),
-        destination: flag("destination"),
-        airline: flag("airline"),
-        minSeats: numFlag("seats"),
-        minBaggageKg: numFlag("min-baggage"),
-        ownGroupsOnly: rest.includes("--own-only"),
-        maxPricePkr: numFlag("max-price"),
-        limit: numFlag("limit") ?? 15,
-        refresh: rest.includes("--refresh"),
-      });
-      break;
-    case "umrah-calc":
-      out = await core.umrah_calculator({
-        adults: numFlag("adults") ?? 1,
-        makkahNights: numFlag("makkah-nights") ?? 7,
-        madinahNights: numFlag("madinah-nights") ?? 7,
-        roomMode: flag("room-mode") === "separate" ? "separate" : "sharing",
-        makkahHotelQuery: flag("makkah-hotel"),
-        madinahHotelQuery: flag("madinah-hotel"),
-        vehicleType: flag("vehicle"),
-        markupPkr: numFlag("markup"),
-      });
-      break;
-    case "tour-calc":
-      out = await core.tour_calculator({
-        country: flag("country") ?? "DUBAI",
-        visaDurationDays: numFlag("visa-days"),
-        adults: numFlag("adults") ?? 1,
-        nights: numFlag("nights") ?? 0,
-      });
-      break;
-    case "vs-diy":
-      out = await core.package_vs_diy({
-        gateway: flag("gateway"),
-        makkahNights: numFlag("makkah-nights") ?? 10,
-        madinahNights: numFlag("madinah-nights") ?? 10,
-        adults: numFlag("adults") ?? 1,
-        roomType: (flag("room-type") as "sharing" | "quad" | "triple" | "double" | undefined) ?? "sharing",
-      });
-      break;
-    case "bookings":
-      out = await core.bookings_list({
-        scope: (flag("scope") as BookingScope | undefined) ?? "all",
-        status: (flag("status") as BookingStatusFilter | undefined) ?? "all",
-      });
-      break;
-    case "quote":
-      out = await core.format_quote({
-        packageIds: flag("packages")?.split(",").filter(Boolean),
-        ticketIds: flag("tickets")?.split(",").filter(Boolean),
-        pilgrimName: flag("name"),
-        markupPkr: numFlag("markup"),
-      });
-      break;
-    case "export":
-      out = await core.export_alramlah({
-        packageIds: flag("packages")?.split(",").filter(Boolean) ?? [],
-        markupPkr: numFlag("markup"),
-        saveToFile: rest.includes("--save"),
-      });
-      break;
-    default:
-      throw new Error(
-        `Unknown CLI command "${cmd}". Supported: status | inventory | calc-catalog | packages | tickets | umrah-calc | tour-calc | vs-diy | bookings | quote | export`,
-      );
+  const { core, handle } = await ensureCoordinator(new LocalCore());
+  try {
+    const out = await dispatchCliCommand(core, cmd, rest);
+    process.stderr.write(`${JSON.stringify(out, null, 2)}\n`);
+  } finally {
+    await handle.close();
   }
-  process.stderr.write(`${JSON.stringify(out, null, 2)}\n`);
 }
 
-await main();
-process.exit(0);
+if (!process.env.VITEST) {
+  await main();
+  process.exit(0);
+}

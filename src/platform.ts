@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 
 export const IS_MAC = process.platform === "darwin";
 export const IS_WIN = process.platform === "win32";
@@ -10,6 +19,8 @@ export const HOME_DIR =
   process.env.TFC_MCP_HOME ?? join(homedir(), ".tfctours-mcp");
 export const OUTPUT_ROOT =
   process.env.TFC_MCP_OUTPUT ?? join(HOME_DIR, "exports");
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export function formatPktTimestamp(date: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -20,11 +31,77 @@ export function formatPktTimestamp(date: Date = new Date()): string {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).formatToParts(date);
   const pick = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((p) => p.type === type)?.value ?? "00";
-  return `${pick("year")}-${pick("month")}-${pick("day")} ${pick("hour")}:${pick("minute")}:${pick("second")} PKT`;
+  const rawHour = Number(pick("hour"));
+  const hour = Number.isFinite(rawHour)
+    ? String(rawHour % 24).padStart(2, "0")
+    : "00";
+  return `${pick("year")}-${pick("month")}-${pick("day")} ${hour}:${pick("minute")}:${pick("second")} PKT`;
+}
+
+export function getPktTodayIso(date: Date = new Date()): string {
+  return formatPktTimestamp(date).slice(0, 10);
+}
+
+export function isValidIsoCalendarDate(dateStr: string): boolean {
+  const match = ISO_DATE_RE.exec(dateStr.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
+}
+
+export function diffIsoCalendarDays(startIso: string, endIso: string): number | null {
+  if (!isValidIsoCalendarDate(startIso) || !isValidIsoCalendarDate(endIso)) {
+    return null;
+  }
+  const startMs = Date.parse(`${startIso.trim()}T00:00:00Z`);
+  const endMs = Date.parse(`${endIso.trim()}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  return Math.round((endMs - startMs) / 86_400_000);
+}
+
+export function atomicWriteFileSync(
+  filePath: string,
+  content: string,
+  mode: number = 0o600,
+): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err: unknown) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (
+      code === "EPERM" ||
+      code === "EACCES" ||
+      code === "EBUSY" ||
+      code === "EXDEV"
+    ) {
+      try {
+        copyFileSync(tmpPath, filePath);
+      } finally {
+        rmSync(tmpPath, { force: true });
+      }
+      return;
+    }
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 export function chromeExecutable(): string {

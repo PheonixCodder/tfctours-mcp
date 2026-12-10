@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -9,10 +9,30 @@ import {
 import { join } from "node:path";
 import { z } from "zod";
 import { shapes, type Core } from "./core.js";
-import { HOME_DIR } from "./platform.js";
+import { HOME_DIR, atomicWriteFileSync } from "./platform.js";
+import { RemoteCore } from "./remote.js";
+import { TfcCooldownError } from "./site/pacing.js";
 
 export const DEFAULT_PORT = Number(process.env.TFC_MCP_PORT ?? 8790);
 export const TOKEN_FILE = join(HOME_DIR, "token");
+
+export const RPC_METHODS = {
+  status: true,
+  inventory_summary: true,
+  calculator_catalog: true,
+  packages_search: true,
+  packages_compare: true,
+  package_details: true,
+  group_tickets_search: true,
+  flights_search: true,
+  umrah_calculator: true,
+  tour_calculator: true,
+  package_vs_diy: true,
+  bookings_list: true,
+  format_quote: true,
+  export_alramlah: true,
+  push_alramlah: true,
+} as const satisfies Record<keyof Core, true>;
 
 export type CoordinatorRole = "owner" | "client" | "none";
 
@@ -68,7 +88,11 @@ export async function startCoordinatorServer(
   const tokenFile = options?.tokenFile ?? TOKEN_FILE;
   const probeRetries = options?.probeRetries ?? 6;
   const token = randomBytes(24).toString("hex");
-  const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const allowedHosts = new Set([
+    `127.0.0.1:${port}`,
+    `localhost:${port}`,
+    `[::1]:${port}`,
+  ]);
 
   const server = createServer(async (req, res) => {
     try {
@@ -87,10 +111,13 @@ export async function startCoordinatorServer(
         return sendJson(res, 401, { error: "Missing or invalid x-tfc-token." });
       }
 
-      const method = url.pathname.match(/^\/api\/(\w+)$/)?.[1] as
-        | keyof Core
-        | undefined;
-      if (req.method === "POST" && method && typeof core[method] === "function") {
+      const rawMethod = url.pathname.match(/^\/api\/(\w+)$/)?.[1];
+      if (
+        req.method === "POST" &&
+        rawMethod &&
+        Object.hasOwn(RPC_METHODS, rawMethod)
+      ) {
+        const method = rawMethod as keyof Core;
         const raw = (await readBody(req, 1024 * 1024)).toString("utf8") || "{}";
         const rawShapes = shapes as Record<string, z.ZodRawShape | undefined>;
         const shape = rawShapes[method];
@@ -103,6 +130,17 @@ export async function startCoordinatorServer(
 
       sendJson(res, 404, { error: "Endpoint not found." });
     } catch (err: unknown) {
+      if (err instanceof TfcCooldownError) {
+        const httpStatus =
+          typeof err.status === "number" ? err.status : 429;
+        return sendJson(res, 429, {
+          error: `HTTP ${httpStatus}: ${err.message}`,
+          code: "COOLDOWN_ACTIVE",
+          httpStatus,
+          cooldownUntilIso: err.cooldownUntilIso,
+          reason: err.reason,
+        });
+      }
       const message =
         err instanceof z.ZodError
           ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
@@ -124,18 +162,33 @@ export async function startCoordinatorServer(
       typeof addr === "object" && addr !== null ? addr.port : port;
     allowedHosts.add(`127.0.0.1:${actualPort}`);
     allowedHosts.add(`localhost:${actualPort}`);
+    allowedHosts.add(`[::1]:${actualPort}`);
 
-    mkdirSync(HOME_DIR, { recursive: true });
-    writeFileSync(tokenFile, token, { mode: 0o600 });
+    atomicWriteFileSync(tokenFile, token, 0o600);
 
+    let closed = false;
     return {
       role: "owner",
       port: actualPort,
       server,
-      close: () =>
-        new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        }),
+      close: () => {
+        if (closed) return Promise.resolve();
+        closed = true;
+        return new Promise<void>((resolve) => {
+          server.close(() => {
+            try {
+              const current = readFileSync(tokenFile, "utf8").trim();
+              if (tokensMatch(token, current)) {
+                rmSync(tokenFile, { force: true });
+              }
+            } catch {
+              // Ignore missing or already-removed token file
+            }
+            resolve();
+          });
+          server.closeAllConnections?.();
+        });
+      },
     };
   }
 
@@ -156,5 +209,27 @@ export async function startCoordinatorServer(
     await new Promise((r) => setTimeout(r, 800));
   }
 
-  return { role: "client", port, close: async () => undefined };
+  return { role: "none", port, close: async () => undefined };
+}
+
+export async function ensureCoordinator(
+  local: Core,
+  options?: { port?: number; tokenFile?: string; probeRetries?: number },
+): Promise<{
+  core: Core;
+  handle: CoordinatorHandle;
+}> {
+  const handle = await startCoordinatorServer(local, options);
+  if (handle.role === "owner") {
+    return { core: local, handle };
+  }
+  if (handle.role === "client") {
+    return {
+      core: new RemoteCore(handle.port, options?.tokenFile ?? TOKEN_FILE),
+      handle,
+    };
+  }
+  throw new Error(
+    `Coordinator port ${handle.port} is occupied by a non-tfctours or unresponsive listener (role: "none").`,
+  );
 }

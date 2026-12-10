@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { validateAlRamlahSyncUrl } from "../../src/formatters/alramlah-studio.js";
 import { formatLogLine, redactSecrets } from "../../src/logger.js";
 import { isAllowedReadOnlyApiPath } from "../../src/site/api.js";
 import { assertReadOnlyUrl, isAllowedReadOnlyUrl } from "../../src/site/selectors.js";
@@ -28,6 +29,13 @@ describe("Logger PII Redaction & Read-Only Guard (CONST-SEC-01, CONST-SEC-02, CO
     expect(line).not.toContain("abcdef123456");
     expect(line).not.toContain("xyz987token");
     expect(redactSecrets("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456")).not.toContain("eyJ");
+
+    const syncLog = formatLogLine("info", "vendor sync headers", {
+      authorization: "Bearer alramlah_secret_sync_token_999",
+      envLine: "ALRAMLAH_SYNC_TOKEN=raw_sync_secret_888",
+    });
+    expect(syncLog).not.toContain("alramlah_secret_sync_token_999");
+    expect(syncLog).not.toContain("raw_sync_secret_888");
   });
 
   it("covers: AC-4 — enforces CONST-SEC-01 read-only route allowlist (blocks Finance & mutating endpoints)", () => {
@@ -37,6 +45,8 @@ describe("Logger PII Redaction & Read-Only Guard (CONST-SEC-01, CONST-SEC-02, CO
     expect(isAllowedReadOnlyUrl("https://groups.tfctours.com/bookings/cancel")).toBe(false);
     expect(isAllowedReadOnlyUrl("https://groups.tfctours.com/auth/logout")).toBe(false);
     expect(() => assertReadOnlyUrl("https://groups.tfctours.com/finance")).toThrow(/CONST-SEC-01/);
+    expect(() => validateAlRamlahSyncUrl("https://groups.tfctours.com/api/bookings/create")).toThrow(/CONST-SEC-01/);
+    expect(() => validateAlRamlahSyncUrl("https://tfctours.com/api/admin/vendor-sync")).toThrow(/CONST-SEC-01/);
     expect(isAllowedReadOnlyApiPath("/api/umrahpackages/")).toBe(true);
     expect(isAllowedReadOnlyApiPath("/api/sector/getUnifiedGroups")).toBe(true);
     expect(isAllowedReadOnlyApiPath("/api/bookings/create")).toBe(false);

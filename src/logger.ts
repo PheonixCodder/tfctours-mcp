@@ -4,25 +4,30 @@
  */
 
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=:-]+/gi, "Bearer [REDACTED]"],
   [
     /(?:sessionid|session_id|connect\.sid|laravel_session|tfc_session|access_token|refresh_token|csrf_token|xsrf-token)\s*=\s*[A-Za-z0-9._~+/-]+/gi,
     "session=[REDACTED]",
   ],
   [
-    /((?:password|passwd|pwd|secret|token|totp|otp|x-tfc-token|authorization|cookie|set-cookie)["']?\s*[:=]\s*["']?)([^"'\s,&;}]+)/gi,
+    /((?:password|passwd|pwd|secret|alramlah_sync_token|sync_token|token|totp|otp|x-tfc-token|authorization|cookie|set-cookie)["']?\s*[:=]\s*["']?)([^"'\s,&;}]+)/gi,
     "$1[REDACTED]",
   ],
   [
     /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
     "[REDACTED_EMAIL]",
   ],
-  [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED_JWT]"],
 ];
 
 export function redactSecrets(input: string, extraSecrets: string[] = []): string {
+  const combinedSecrets = [
+    ...extraSecrets,
+    ...(process.env.ALRAMLAH_SYNC_TOKEN ? [process.env.ALRAMLAH_SYNC_TOKEN] : []),
+    ...(process.env.TFC_PASSWORD ? [process.env.TFC_PASSWORD] : []),
+  ];
   let out = input;
-  for (const secret of extraSecrets) {
+  for (const secret of combinedSecrets) {
     const trimmed = secret.trim();
     if (trimmed.length >= 3) {
       out = out.split(trimmed).join("[REDACTED]");

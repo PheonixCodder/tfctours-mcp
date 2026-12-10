@@ -20,6 +20,8 @@ A local TypeScript MCP server and CLI for Al Ramlah Travels that drives **The Fl
 | 9 | Al Ramlah WhatsApp & Studio formatters, CLI, wiring & certification | Slice 7 | done |
 | 10 | Production hardening, TFC own groups merge, smart calculator & query parity | Slice 8 | done |
 | 11 | Operational polish, Special Deals, Studio file export, full playbook & baseline commit | Slice 9 | done |
+| 12 | Al Ramlah Vendor Sync v2 (`packages[]` + `tickets[]`) & `tfc_push_alramlah` | Slice 10 | done |
+| 13 | Anti-burst pacing, 60-minute circuit breaker & sequential API execution | Slice 11 | done |
 
 ## Foundations
 
@@ -94,3 +96,17 @@ spec [0009](docs/specs/0009-production-hardening-and-query-parity/index.md) · c
 
 Expand `tfc://playbook` across all 15 MCP tools, preserve `\n\n` paragraph breaks in WhatsApp quotes, surface live `specialOffers` in `tfc_inventory_summary`, add `saveToFile` disk export to `tfc_export_alramlah`, and create the clean initial Git baseline commit.
 spec [0010](docs/specs/0010-operational-polish-and-baseline-commit/index.md) · code in `src/playbook.ts`, `src/formatters/whatsapp-quote.ts`, `src/site/packages.ts`, `src/core.ts`
+
+## Slice 10: Al Ramlah Vendor Sync v2 & Direct Push
+
+### 12. Al Ramlah Vendor Sync v2 (`packages[]` + `tickets[]`) & `tfc_push_alramlah` · done
+
+Ratify `OD-07`, upgrade `tfc_export_alramlah` to emit `al-ramlah-vendor-sync/v2` (`packages[]` preserving `upstreamSource` + optional `tickets[]` across `tfc-own`/`mct`/`al-haider` with true wholesale `trueNetPkr`), add `tfc_push_alramlah` pushing via `ALRAMLAH_SYNC_TOKEN` to URL-allowlisted `/api/admin/vendor-sync`, scrub sync tokens/Bearer headers in `src/logger.ts`, and lock with hermetic + empirical fixture tests.
+spec [0011](docs/specs/0011-alramlah-vendor-sync-v2/index.md) · code in `src/formatters/alramlah-studio.ts`, `src/auth-vault.ts`, `src/logger.ts`, `src/domain/aliases.ts`, `src/site/tickets.ts`, `src/core.ts`, `src/remote.ts`, `src/index.ts`
+
+## Slice 11: Anti-burst pacing, 60-minute circuit breaker & sequential API execution
+
+### 13. Anti-burst pacing, 60-minute circuit breaker & sequential API execution · done
+
+Harden `tfctours-mcp` for `Spec 0044` (`CONST-SYNC-02` / `OD-13`) via `src/site/pacing.ts` (`concurrency = 1`, `4–8s` randomized human jitter between consecutive `tfcApiGetJson` calls, persistent 60-minute `~/.tfctours-mcp/cooldown.json` circuit breaker with `0` retries on `429/403/502/503/504` or CAPTCHA/2FA challenges), expose `cooldown` on `getTfcSessionState`, and convert every `Promise.all` API burst (`tickets.ts`, `calculators.ts`, `bookings.ts`, `packages.ts`, `session.ts`) to sequential `await` calls.
+spec [0012](docs/specs/0012-pacing-and-circuit-breaker/index.md) · code in `src/site/pacing.ts`, `src/site/api.ts`, `src/site/session.ts`, `src/site/tickets.ts`, `src/site/calculators.ts`, `src/site/bookings.ts`, `src/site/packages.ts`

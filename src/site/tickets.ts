@@ -1,23 +1,30 @@
 import { z } from "zod";
 import { TFC_BASE_URL } from "../chrome.js";
 import {
+  KSA_AIRPORTS,
   normalizeAirlineName,
   normalizeAirportCode,
   normalizeGroupCategory,
 } from "../domain/aliases.js";
-import { applyAlRamlahMarkup, type MarkupOptions } from "../domain/pricing.js";
-import { formatPktTimestamp } from "../platform.js";
+import {
+  applyAlRamlahMarkup,
+  computeInfantRetailPkr,
+  parseSingleBaggageKg,
+  type MarkupOptions,
+} from "../domain/pricing.js";
+import { logger } from "../logger.js";
+import { formatPktTimestamp, isValidIsoCalendarDate } from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
 
 const CACHE_TTL_MS = 180_000;
 
 const unifiedDetailSchema = z.object({
-  flight_no: z.string().optional().default(""),
+  flight_no: z.string().nullable().optional().transform((v) => v ?? ""),
   dep_date: z.string().nullable().optional(),
   flight_date: z.string().nullable().optional(),
   dept_time: z.string().nullable().optional(),
-  origin: z.string().optional().default(""),
-  destination: z.string().optional().default(""),
+  origin: z.string().nullable().optional().transform((v) => v ?? ""),
+  destination: z.string().nullable().optional().transform((v) => v ?? ""),
   arv_date: z.string().nullable().optional(),
   arv_time: z.string().nullable().optional(),
   baggage: z.string().nullable().optional(),
@@ -26,12 +33,14 @@ const unifiedDetailSchema = z.object({
 
 const unifiedGroupSchema = z.object({
   id: z.union([z.number(), z.string()]),
-  source: z.string().optional().default("tfc"),
-  isOwnGroup: z.boolean().optional().default(false),
-  sector: z.string().optional().default(""),
-  sectorKey: z.string().optional().default(""),
-  type: z.string().optional().default(""),
-  available_no_of_pax: z.number().optional().default(0),
+  source: z.string().nullable().optional().transform((v) => v || "tfc"),
+  isOwnGroup: z.boolean().nullable().optional().transform((v) => v ?? false),
+  internalStatus: z.string().nullable().optional(),
+  showSeat: z.boolean().nullable().optional().transform((v) => v ?? true),
+  sector: z.string().nullable().optional().transform((v) => v ?? ""),
+  sectorKey: z.string().nullable().optional().transform((v) => v ?? ""),
+  type: z.string().nullable().optional().transform((v) => v ?? ""),
+  available_no_of_pax: z.number().nullable().optional().transform((v) => v ?? 0),
   price: z.number().nullable().optional(),
   sale_price: z.number().nullable().optional(),
   childPrice: z.number().nullable().optional(),
@@ -41,40 +50,40 @@ const unifiedGroupSchema = z.object({
   pnr: z.string().nullable().optional(),
   dept_date: z.string().nullable().optional(),
   arv_date: z.string().nullable().optional(),
-  details: z.array(unifiedDetailSchema).optional().default([]),
+  details: z.array(unifiedDetailSchema).nullable().optional().transform((v) => v ?? []),
   airline: z
     .object({
-      airline_name: z.string().optional().default(""),
-      short_name: z.string().optional().default(""),
+      airline_name: z.string().nullable().optional().transform((v) => v ?? ""),
+      short_name: z.string().nullable().optional().transform((v) => v ?? ""),
     })
     .nullable()
     .optional(),
 });
 
 const ownGroupFlightSchema = z.object({
-  airline: z.string().optional().default(""),
-  flightNo: z.string().optional().default(""),
+  airline: z.string().nullable().optional().transform((v) => v ?? ""),
+  flightNo: z.string().nullable().optional().transform((v) => v ?? ""),
   depDate: z.string().nullable().optional(),
   depTime: z.string().nullable().optional(),
   arrDate: z.string().nullable().optional(),
   arrTime: z.string().nullable().optional(),
-  sectorFrom: z.string().optional().default(""),
-  sectorTo: z.string().optional().default(""),
+  sectorFrom: z.string().nullable().optional().transform((v) => v ?? ""),
+  sectorTo: z.string().nullable().optional().transform((v) => v ?? ""),
   baggage: z.string().nullable().optional(),
   meal: z.string().nullable().optional(),
 });
 
 const ownGroupSchema = z.object({
   _id: z.string(),
-  groupBookingId: z.string().optional(),
-  sector: z.string().optional().default(""),
-  airline: z.string().optional().default(""),
-  groupCategory: z.string().optional().default("Umrah Groups"),
-  groupType: z.string().optional().default("Umrah Groups"),
-  groupName: z.string().optional().default(""),
-  totalSeats: z.number().optional().default(0),
-  totalSeatsAfterPartial: z.number().optional(),
-  flights: z.array(ownGroupFlightSchema).optional().default([]),
+  groupBookingId: z.string().nullable().optional().transform((v) => v ?? undefined),
+  sector: z.string().nullable().optional().transform((v) => v ?? ""),
+  airline: z.string().nullable().optional().transform((v) => v ?? ""),
+  groupCategory: z.string().nullable().optional().transform((v) => v || "Umrah Groups"),
+  groupType: z.string().nullable().optional().transform((v) => v || "Umrah Groups"),
+  groupName: z.string().nullable().optional().transform((v) => v ?? ""),
+  totalSeats: z.number().nullable().optional().transform((v) => v ?? 0),
+  totalSeatsAfterPartial: z.number().nullable().optional().transform((v) => v ?? undefined),
+  flights: z.array(ownGroupFlightSchema).nullable().optional().transform((v) => v ?? []),
   price: z
     .object({
       sellingAdultPriceB2B: z.number().nullable().optional(),
@@ -84,18 +93,19 @@ const ownGroupSchema = z.object({
     })
     .nullable()
     .optional(),
-  internalStatus: z.string().optional().default("Public"),
+  internalStatus: z.string().nullable().optional().transform((v) => v || "Public"),
+  showSeat: z.boolean().nullable().optional().transform((v) => v ?? true),
 });
 
-const unifiedResponseSchema = z.object({
+const unifiedEnvelopeSchema = z.object({
   success: z.boolean().optional(),
   total: z.number().optional(),
-  data: z.array(unifiedGroupSchema).default([]),
+  data: z.array(z.unknown()),
 });
 
-const ownGroupResponseSchema = z.object({
+const ownGroupEnvelopeSchema = z.object({
   success: z.boolean().optional(),
-  data: z.array(ownGroupSchema).default([]),
+  data: z.array(z.unknown()),
 });
 
 const marginResponseSchema = z.object({
@@ -109,6 +119,11 @@ const marginResponseSchema = z.object({
     .optional(),
 });
 
+export interface PortalMarginConfig {
+  value: number;
+  type: "amount" | "percentage";
+}
+
 export interface NormalizedGroupTicket {
   id: string;
   source: string;
@@ -121,6 +136,7 @@ export interface NormalizedGroupTicket {
   isRoundTrip: boolean;
   airline: string;
   airlineCanonical: string;
+  airlineShortName: string | null;
   departureDate: string | null;
   returnDate: string | null;
   seatsAvailable: number;
@@ -135,6 +151,7 @@ export interface NormalizedGroupTicket {
   childNetPkr: number | null;
   childRetailPkr: number | null;
   infantNetPkr: number | null;
+  infantRetailPkr?: number | null;
   legs: {
     flightNo: string;
     depDate: string | null;
@@ -164,12 +181,66 @@ let cachedGroups: {
   unified: RawUnifiedGroup[];
   ownGroups: RawOwnGroup[];
   portalMarginPkr: number;
+  portalMargin: PortalMarginConfig;
 } | null = null;
+
+let cachedOwnGroupsOnly: {
+  fetchedAt: number;
+  items: RawOwnGroup[];
+} | null = null;
+
+export function clearGroupTicketsCache(): void {
+  cachedGroups = null;
+  cachedOwnGroupsOnly = null;
+}
+
+function normalizePortalMarginConfig(
+  margin: number | PortalMarginConfig,
+): PortalMarginConfig {
+  if (typeof margin === "number") {
+    return {
+      value: Number.isFinite(margin) && margin > 0 ? margin : 0,
+      type: "amount",
+    };
+  }
+  return {
+    value: Number.isFinite(margin.value) && margin.value > 0 ? margin.value : 0,
+    type: margin.type === "percentage" ? "percentage" : "amount",
+  };
+}
+
+function applyPortalMargin(
+  sellingPkr: number | null | undefined,
+  margin: PortalMarginConfig,
+): number | null {
+  if (
+    sellingPkr === null ||
+    sellingPkr === undefined ||
+    !Number.isFinite(sellingPkr) ||
+    sellingPkr <= 0
+  ) {
+    return null;
+  }
+  if (margin.value <= 0) return Math.round(sellingPkr);
+  if (margin.type === "percentage") {
+    return Math.round(sellingPkr * (1 + margin.value / 100));
+  }
+  return Math.round(sellingPkr + margin.value);
+}
 
 function isoDateOnly(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-  return m?.[1] ?? null;
+  const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  const iso = m?.[1] ?? null;
+  return iso && isValidIsoCalendarDate(iso) ? iso : null;
+}
+
+export function isPublicStandaloneTicket(raw: {
+  internalStatus?: string | null;
+  showSeat?: boolean;
+}): boolean {
+  const status = (raw.internalStatus ?? "Public").trim().toLowerCase();
+  return status === "public" && raw.showSeat !== false;
 }
 
 export function parseDirectionalBaggageKg(raw: string | null | undefined): {
@@ -177,19 +248,131 @@ export function parseDirectionalBaggageKg(raw: string | null | undefined): {
   returnKg: number | null;
 } {
   if (!raw) return { outboundKg: null, returnKg: null };
-  const matches = [...raw.matchAll(/(\d{2})(?:\s*\+\s*\d+)?/g)].map((m) => Number(m[1]));
-  if (matches.length === 0) return { outboundKg: null, returnKg: null };
+  const trimmed = raw.trim();
+  if (!trimmed || /^\d$/.test(trimmed)) {
+    return { outboundKg: null, returnKg: null };
+  }
+
+  const slashParts = trimmed
+    .split(/\s*\/\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawSegments =
+    slashParts.length > 1
+      ? slashParts
+      : [
+          ...trimmed.matchAll(
+            /(?:\d+\s*PC\s*[x×*]\s*\d+|\d+(?:\s*\+\s*\d+)+|\d{2,}\s*(?:kg)?)/gi,
+          ),
+        ].map((m) => m[0].trim());
+
+  const weights = rawSegments
+    .map((seg) => parseSingleBaggageKg(seg))
+    .filter((w): w is number => w !== null && w > 0);
+  if (weights.length === 0) return { outboundKg: null, returnKg: null };
   return {
-    outboundKg: matches[0] ?? null,
-    returnKg: matches[1] ?? matches[0] ?? null,
+    outboundKg: weights[0] ?? null,
+    returnKg: weights[1] ?? weights[0] ?? null,
   };
+}
+
+function resolveTicketRouteAndReturn(
+  legs: NormalizedGroupTicket["legs"],
+  rawSector: string,
+  rawType: string,
+  rawDeptDate: string | null | undefined,
+  rawArvDate: string | null | undefined,
+): {
+  origin: string;
+  destination: string;
+  isRoundTrip: boolean;
+  returnDate: string | null;
+} {
+  const sectorParts = rawSector
+    .replace(/\(.*?\)/g, "")
+    .split(/[-/\s]+/)
+    .filter(Boolean)
+    .map(normalizeAirportCode);
+
+  const origin = legs[0]?.origin || sectorParts[0] || "";
+  const lastLeg = legs[legs.length - 1];
+  const isOneWayType = /one[\s-]?way/i.test(rawType);
+
+  let isRoundTrip = false;
+  if (!isOneWayType) {
+    if (legs.length >= 2 && lastLeg?.destination && lastLeg.destination === origin) {
+      isRoundTrip = true;
+    } else if (
+      legs.length <= 1 &&
+      sectorParts.length >= 3 &&
+      sectorParts[sectorParts.length - 1] === origin
+    ) {
+      isRoundTrip = true;
+    } else if (/umrah|round/i.test(rawType) && (legs.length >= 2 || Boolean(rawArvDate))) {
+      isRoundTrip = true;
+    }
+  }
+
+  let destination = "";
+  if (!isRoundTrip) {
+    destination =
+      lastLeg?.destination ||
+      sectorParts[sectorParts.length - 1] ||
+      legs[0]?.destination ||
+      "";
+  } else if (legs.length >= 4) {
+    const ksaLeg = legs.find((l) => KSA_AIRPORTS.has(l.destination));
+    const turnaroundLeg = legs[Math.floor(legs.length / 2) - 1];
+    destination =
+      ksaLeg?.destination ||
+      turnaroundLeg?.destination ||
+      sectorParts.find((c) => c !== origin && KSA_AIRPORTS.has(c)) ||
+      sectorParts[Math.floor(sectorParts.length / 2)] ||
+      legs[0]?.destination ||
+      "";
+  } else {
+    const sectorKsa = sectorParts.find(
+      (c, idx) => idx > 0 && idx < sectorParts.length - 1 && KSA_AIRPORTS.has(c),
+    );
+    destination =
+      (legs.length >= 2 ? legs[0]?.destination : undefined) ||
+      sectorKsa ||
+      sectorParts[1] ||
+      sectorParts[sectorParts.length - 1] ||
+      "";
+  }
+
+  const outboundDate = isoDateOnly(rawDeptDate) ?? legs[0]?.depDate ?? null;
+  let returnDate = isRoundTrip
+    ? (isoDateOnly(rawArvDate) ?? (legs.length > 1 ? (lastLeg?.depDate ?? null) : null))
+    : null;
+
+  if (isRoundTrip) {
+    const validReturn =
+      returnDate !== null &&
+      isValidIsoCalendarDate(returnDate) &&
+      (outboundDate === null || returnDate >= outboundDate);
+    if (!validReturn) {
+      logger.warn("Downgrading round-trip TFC ticket with missing or invalid returnDate", {
+        sector: rawSector,
+        rawType,
+        outboundDate,
+        returnDate,
+      });
+      isRoundTrip = false;
+      returnDate = null;
+    }
+  }
+
+  return { origin, destination, isRoundTrip, returnDate };
 }
 
 export function normalizeGroupTicket(
   raw: RawUnifiedGroup,
-  portalMarginPkr: number,
+  portalMargin: number | PortalMarginConfig,
   markup: MarkupOptions = {},
 ): NormalizedGroupTicket {
+  const marginCfg = normalizePortalMarginConfig(portalMargin);
   const legs = raw.details.map((d) => ({
     flightNo: d.flight_no,
     depDate: isoDateOnly(d.dep_date ?? d.flight_date),
@@ -200,19 +383,72 @@ export function normalizeGroupTicket(
     arrTime: d.arv_time ?? null,
   }));
 
-  const sectorParts = raw.sector
-    .split(/[-/\s]+/)
-    .filter(Boolean)
-    .map(normalizeAirportCode);
-  const origin = legs[0]?.origin ?? sectorParts[0] ?? "";
-  const destination = legs[0]?.destination ?? sectorParts[1] ?? "";
-  const isRoundTrip = legs.length >= 2 || Boolean(raw.arv_date);
+  const { origin, destination, isRoundTrip, returnDate } =
+    resolveTicketRouteAndReturn(
+      legs,
+      raw.sector,
+      raw.type,
+      raw.dept_date,
+      raw.arv_date,
+    );
 
   const airlineRaw = raw.airline?.airline_name || raw.airline?.short_name || "";
-  const rawSelling = raw.sale_price ?? raw.price ?? null;
-  const pricedAdult = applyAlRamlahMarkup(rawSelling, markup);
-  const pricedChild = applyAlRamlahMarkup(raw.childPrice, markup);
-  const bag = parseDirectionalBaggageKg(raw.baggage);
+  const airlineShortName = raw.airline?.short_name?.trim() || null;
+
+  // Apply TFC B2B platform margin (/api/sector/getMargin) to non-own unified fares (E-104).
+  const rawBaseSelling = raw.sale_price ?? raw.price ?? null;
+  const adultSelling = raw.isOwnGroup
+    ? rawBaseSelling
+    : applyPortalMargin(rawBaseSelling, marginCfg);
+  const childSelling = raw.isOwnGroup
+    ? raw.childPrice
+    : applyPortalMargin(raw.childPrice, marginCfg);
+
+  const pricedAdult = applyAlRamlahMarkup(adultSelling, markup);
+  const pricedChild = applyAlRamlahMarkup(childSelling, markup);
+  const infantNetPkr =
+    raw.infantPrice && raw.infantPrice > 0 ? Math.round(raw.infantPrice) : null;
+
+  // E-109: Fall back to raw.details[].baggage and raw.details[].meal when top-level is missing or corrupt single digit ("1").
+  const topBag = raw.baggage?.trim() ?? "";
+  const topBagValid = Boolean(topBag) && !/^\d$/.test(topBag);
+  const detailBags = raw.details
+    .map((d) => d.baggage?.trim() ?? "")
+    .filter((b) => Boolean(b) && !/^\d$/.test(b));
+
+  const bagDisplay = topBagValid
+    ? topBag
+    : detailBags.length > 0
+      ? [...new Set(detailBags)].join(" / ")
+      : null;
+  const parsedDirBag = parseDirectionalBaggageKg(bagDisplay);
+  const outboundKg =
+    topBagValid
+      ? parsedDirBag.outboundKg
+      : (parseSingleBaggageKg(detailBags[0]) ?? parsedDirBag.outboundKg);
+  const returnDetailBag =
+    raw.details.length >= 2
+      ? (raw.details[raw.details.length - 1]?.baggage?.trim() ?? "")
+      : detailBags[0];
+  const returnKg = !isRoundTrip
+    ? null
+    : topBagValid
+      ? parsedDirBag.returnKg
+      : (parseSingleBaggageKg(returnDetailBag) ??
+        parsedDirBag.returnKg ??
+        outboundKg);
+
+  const detailMeals = raw.details
+    .map((d) => d.meal?.trim() ?? "")
+    .filter(Boolean);
+  const mealStr =
+    raw.meal?.trim() ||
+    detailMeals.find((m) => /^yes|included|true$/i.test(m)) ||
+    detailMeals[0] ||
+    null;
+  const mealIncluded =
+    /^yes|included|true$/i.test(mealStr ?? "") ||
+    detailMeals.some((m) => /^yes|included|true$/i.test(m));
 
   return {
     id: `${raw.source}:${String(raw.id)}`,
@@ -226,31 +462,32 @@ export function normalizeGroupTicket(
     isRoundTrip,
     airline: airlineRaw,
     airlineCanonical: normalizeAirlineName(airlineRaw),
+    airlineShortName,
     departureDate: isoDateOnly(raw.dept_date) ?? legs[0]?.depDate ?? null,
-    returnDate:
-      isoDateOnly(raw.arv_date) ??
-      (legs.length > 1 ? legs[legs.length - 1]?.depDate ?? null : null),
-    seatsAvailable: raw.available_no_of_pax,
-    baggage: raw.baggage ?? null,
-    outboundBaggageKg: bag.outboundKg,
-    returnBaggageKg: bag.returnKg,
-    meal: raw.meal ?? null,
-    mealIncluded: /^yes$/i.test(raw.meal ?? ""),
-    portalPsfMarginPkr: portalMarginPkr,
+    returnDate,
+    seatsAvailable: Math.max(0, Math.round(raw.available_no_of_pax)),
+    baggage: bagDisplay,
+    outboundBaggageKg: outboundKg,
+    returnBaggageKg: isRoundTrip ? returnKg : null,
+    meal: mealStr,
+    mealIncluded,
+    portalPsfMarginPkr: marginCfg.value,
     adultNetPkr: pricedAdult.tfcNetPkr,
     adultRetailPkr: pricedAdult.retailPkr,
     childNetPkr: pricedChild.tfcNetPkr,
     childRetailPkr: pricedChild.retailPkr,
-    infantNetPkr: raw.infantPrice && raw.infantPrice > 0 ? Math.round(raw.infantPrice) : null,
+    infantNetPkr,
+    infantRetailPkr: computeInfantRetailPkr(infantNetPkr, markup),
     legs,
   };
 }
 
 export function normalizeOwnGroupTicket(
   raw: RawOwnGroup,
-  portalMarginPkr: number,
+  portalMargin: number | PortalMarginConfig,
   markup: MarkupOptions = {},
 ): NormalizedGroupTicket {
+  const marginCfg = normalizePortalMarginConfig(portalMargin);
   const legs = raw.flights.map((f) => ({
     flightNo: f.flightNo,
     depDate: isoDateOnly(f.depDate),
@@ -261,22 +498,29 @@ export function normalizeOwnGroupTicket(
     arrTime: f.arrTime ?? null,
   }));
 
-  const sectorParts = raw.sector
-    .split(/[-/\s]+/)
-    .filter(Boolean)
-    .map(normalizeAirportCode);
-  const origin = legs[0]?.origin ?? sectorParts[0] ?? "";
-  const destination = legs[0]?.destination ?? sectorParts[1] ?? "";
-  const isRoundTrip = legs.length >= 2;
+  const { origin, destination, isRoundTrip, returnDate } =
+    resolveTicketRouteAndReturn(
+      legs,
+      raw.sector,
+      raw.groupType || raw.groupCategory,
+      legs[0]?.depDate ?? null,
+      null,
+    );
 
   const adultSelling = raw.price?.sellingAdultPriceB2B ?? null;
   const childSelling = raw.price?.sellingChildPriceB2B ?? null;
   const infantSelling = raw.price?.sellingInfantPriceB2B ?? null;
   const pricedAdult = applyAlRamlahMarkup(adultSelling, markup);
   const pricedChild = applyAlRamlahMarkup(childSelling, markup);
+  const infantNetPkr =
+    infantSelling && infantSelling > 0 ? Math.round(infantSelling) : null;
 
   const obBag = parseDirectionalBaggageKg(raw.flights[0]?.baggage ?? null).outboundKg;
-  const ibBag = parseDirectionalBaggageKg(raw.flights[1]?.baggage ?? raw.flights[0]?.baggage ?? null).outboundKg;
+  const ibBag = isRoundTrip
+    ? parseDirectionalBaggageKg(
+        raw.flights[raw.flights.length - 1]?.baggage ?? raw.flights[0]?.baggage ?? null,
+      ).outboundKg
+    : null;
   const bagDisplay = raw.flights.map((f) => f.baggage).filter(Boolean).join(" / ") || null;
   const mealStr = raw.flights[0]?.meal ?? null;
 
@@ -292,21 +536,131 @@ export function normalizeOwnGroupTicket(
     isRoundTrip,
     airline: raw.airline,
     airlineCanonical: normalizeAirlineName(raw.airline),
+    airlineShortName: null,
     departureDate: legs[0]?.depDate ?? null,
-    returnDate: legs.length > 1 ? legs[legs.length - 1]?.depDate ?? null : null,
-    seatsAvailable: raw.totalSeatsAfterPartial ?? raw.totalSeats,
+    returnDate,
+    seatsAvailable: Math.max(0, Math.round(raw.totalSeatsAfterPartial ?? raw.totalSeats)),
     baggage: bagDisplay,
     outboundBaggageKg: obBag,
     returnBaggageKg: ibBag,
     meal: mealStr,
-    mealIncluded: /^yes$/i.test(mealStr ?? ""),
-    portalPsfMarginPkr: portalMarginPkr,
+    mealIncluded: /^yes|included|true$/i.test(mealStr ?? ""),
+    portalPsfMarginPkr: marginCfg.value,
     adultNetPkr: pricedAdult.tfcNetPkr,
     adultRetailPkr: pricedAdult.retailPkr,
     childNetPkr: pricedChild.tfcNetPkr,
     childRetailPkr: pricedChild.retailPkr,
-    infantNetPkr: infantSelling && infantSelling > 0 ? Math.round(infantSelling) : null,
+    infantNetPkr,
+    infantRetailPkr: computeInfantRetailPkr(infantNetPkr, markup),
     legs,
+  };
+}
+
+function coalesceUnifiedSiblingMetadata(
+  winner: RawUnifiedGroup,
+  loser: RawUnifiedGroup,
+): RawUnifiedGroup {
+  const topBag = winner.baggage?.trim() ?? "";
+  const loserBag = loser.baggage?.trim() ?? "";
+  const mergedDetails = winner.details.map((d, idx) => {
+    const siblingDetail = loser.details[idx];
+    return {
+      ...d,
+      baggage:
+        d.baggage && !/^\d$/.test(d.baggage.trim())
+          ? d.baggage
+          : (siblingDetail?.baggage ?? d.baggage),
+      meal: d.meal || siblingDetail?.meal || d.meal,
+    };
+  });
+  return {
+    ...winner,
+    sale_price: winner.sale_price ?? loser.sale_price,
+    childPrice:
+      winner.childPrice && winner.childPrice > 0 ? winner.childPrice : loser.childPrice,
+    infantPrice:
+      winner.infantPrice && winner.infantPrice > 0 ? winner.infantPrice : loser.infantPrice,
+    baggage:
+      topBag && !/^\d$/.test(topBag)
+        ? winner.baggage
+        : loserBag && !/^\d$/.test(loserBag)
+          ? loser.baggage
+          : winner.baggage,
+    meal: winner.meal?.trim() || loser.meal?.trim() || winner.meal,
+    details: mergedDetails,
+  };
+}
+
+function scoreUnifiedTicketMetadata(raw: RawUnifiedGroup): number {
+  let score = 0;
+  if (raw.baggage && !/^\d$/.test(raw.baggage.trim())) score += 2;
+  if (raw.meal?.trim()) score += 2;
+  if (raw.details.some((d) => d.baggage && !/^\d$/.test(d.baggage.trim()))) score += 1;
+  if (raw.details.some((d) => Boolean(d.meal?.trim()))) score += 1;
+  if (raw.sale_price && raw.sale_price > 0) score += 1;
+  return score;
+}
+
+export function resolvePublicGroupTickets(
+  unified: RawUnifiedGroup[],
+  ownGroups: RawOwnGroup[],
+): {
+  publicOwnGroups: RawOwnGroup[];
+  dedupedUnifiedGroups: RawUnifiedGroup[];
+} {
+  const publicOwnGroups = ownGroups.filter(isPublicStandaloneTicket);
+  const ownIdSet = new Set<string>();
+  for (const own of ownGroups) {
+    ownIdSet.add(own._id.trim().toLowerCase());
+    if (own.groupBookingId) {
+      ownIdSet.add(own.groupBookingId.trim().toLowerCase());
+    }
+  }
+
+  const publicUnified = unified.filter((u) => {
+    if (!isPublicStandaloneTicket(u)) return false;
+    if (u.isOwnGroup) return false;
+    if (ownIdSet.has(String(u.id).trim().toLowerCase())) return false;
+    return true;
+  });
+
+  const dedupMap = new Map<string, RawUnifiedGroup>();
+  const nonKeyed: RawUnifiedGroup[] = [];
+
+  for (const row of publicUnified) {
+    const pnr = (row.pnr ?? "").trim().toUpperCase();
+    const depDate = isoDateOnly(row.dept_date) ?? "";
+    const sector = row.sector.trim().toUpperCase().replace(/\s+/g, " ");
+    const price = Math.round(row.sale_price ?? row.price ?? 0);
+    if (!pnr || !depDate || !sector || price <= 0) {
+      nonKeyed.push(row);
+      continue;
+    }
+
+    const dedupKey = `${pnr}|${depDate}|${sector}|${price}`;
+    const existing = dedupMap.get(dedupKey);
+    if (!existing) {
+      dedupMap.set(dedupKey, row);
+      continue;
+    }
+
+    const seatDiff = row.available_no_of_pax - existing.available_no_of_pax;
+    const chooseIncoming =
+      seatDiff > 0 ||
+      (seatDiff === 0 &&
+        scoreUnifiedTicketMetadata(row) > scoreUnifiedTicketMetadata(existing));
+
+    dedupMap.set(
+      dedupKey,
+      chooseIncoming
+        ? coalesceUnifiedSiblingMetadata(row, existing)
+        : coalesceUnifiedSiblingMetadata(existing, row),
+    );
+  }
+
+  return {
+    publicOwnGroups,
+    dedupedUnifiedGroups: [...dedupMap.values(), ...nonKeyed],
   };
 }
 
@@ -320,24 +674,61 @@ export async function fetchRawGroupTickets(refresh = false) {
     };
   }
 
-  const [unifiedRaw, ownRaw, marginRaw] = await Promise.all([
-    tfcApiGetJson<unknown>("/api/sector/getUnifiedGroups"),
-    tfcApiGetJson<unknown>("/api/group-ticketing").catch(() => ({ data: [] })),
-    tfcApiGetJson<unknown>("/api/sector/getMargin").catch(() => ({ success: false })),
-  ]);
+  const unifiedRaw = await tfcApiGetJson<unknown>("/api/sector/getUnifiedGroups");
+  const ownRaw = await tfcApiGetJson<unknown>("/api/group-ticketing");
+  const marginRaw = await tfcApiGetJson<unknown>("/api/sector/getMargin");
 
-  const parsedUnified = unifiedResponseSchema.parse(unifiedRaw);
-  const parsedOwn = ownGroupResponseSchema.safeParse(ownRaw);
-  const marginParsed = marginResponseSchema.safeParse(marginRaw);
-  const portalMarginPkr = marginParsed.success ? (marginParsed.data.data?.value ?? 0) : 0;
+  const unifiedEnv = unifiedEnvelopeSchema.parse(unifiedRaw);
+  const ownEnv = ownGroupEnvelopeSchema.parse(ownRaw);
+  const marginParsed = marginResponseSchema.parse(marginRaw);
+
+  const unified: RawUnifiedGroup[] = [];
+  for (let idx = 0; idx < unifiedEnv.data.length; idx++) {
+    const parsed = unifiedGroupSchema.safeParse(unifiedEnv.data[idx]);
+    if (parsed.success) {
+      unified.push(parsed.data);
+    } else {
+      logger.warn("Skipped malformed unified TFC ticket row", {
+        index: idx,
+        issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
+      });
+    }
+  }
+
+  const ownGroups: RawOwnGroup[] = [];
+  for (let idx = 0; idx < ownEnv.data.length; idx++) {
+    const parsed = ownGroupSchema.safeParse(ownEnv.data[idx]);
+    if (parsed.success) {
+      ownGroups.push(parsed.data);
+    } else {
+      logger.warn("Skipped malformed own-group TFC ticket row", {
+        index: idx,
+        issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
+      });
+    }
+  }
+
+  const portalMargin: PortalMarginConfig = {
+    value: marginParsed.data?.value ?? 0,
+    type:
+      marginParsed.data?.type?.trim().toLowerCase() === "percentage"
+        ? "percentage"
+        : "amount",
+  };
+  const portalMarginPkr = portalMargin.value;
   const fetchedAtPkt = formatPktTimestamp();
 
   cachedGroups = {
-    fetchedAt: now,
+    fetchedAt: Date.now(),
     fetchedAtPkt,
-    unified: parsedUnified.data,
-    ownGroups: parsedOwn.success ? parsedOwn.data.data : [],
+    unified,
+    ownGroups,
     portalMarginPkr,
+    portalMargin,
+  };
+  cachedOwnGroupsOnly = {
+    fetchedAt: cachedGroups.fetchedAt,
+    items: ownGroups,
   };
 
   return {
@@ -345,6 +736,35 @@ export async function fetchRawGroupTickets(refresh = false) {
     cacheHit: false,
     cacheAgeSeconds: 0,
   };
+}
+
+export async function fetchRawOwnGroupTickets(
+  refresh = false,
+): Promise<RawOwnGroup[]> {
+  const now = Date.now();
+  if (!refresh && cachedGroups && now - cachedGroups.fetchedAt < CACHE_TTL_MS) {
+    return cachedGroups.ownGroups;
+  }
+  if (!refresh && cachedOwnGroupsOnly && now - cachedOwnGroupsOnly.fetchedAt < CACHE_TTL_MS) {
+    return cachedOwnGroupsOnly.items;
+  }
+
+  const ownRaw = await tfcApiGetJson<unknown>("/api/group-ticketing");
+  const ownEnv = ownGroupEnvelopeSchema.parse(ownRaw);
+  const ownGroups: RawOwnGroup[] = [];
+  for (let idx = 0; idx < ownEnv.data.length; idx++) {
+    const parsed = ownGroupSchema.safeParse(ownEnv.data[idx]);
+    if (parsed.success) {
+      ownGroups.push(parsed.data);
+    } else {
+      logger.warn("Skipped malformed own-group TFC ticket row", {
+        index: idx,
+        issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
+      });
+    }
+  }
+  cachedOwnGroupsOnly = { fetchedAt: Date.now(), items: ownGroups };
+  return ownGroups;
 }
 
 export interface SearchGroupTicketsInput {
@@ -368,8 +788,15 @@ export interface SearchGroupTicketsInput {
 }
 
 export async function searchGroupTickets(input: SearchGroupTicketsInput) {
-  const { unified, ownGroups, portalMarginPkr, fetchedAtPkt, cacheHit, cacheAgeSeconds } =
-    await fetchRawGroupTickets(input.refresh ?? false);
+  const {
+    unified,
+    ownGroups,
+    portalMargin,
+    portalMarginPkr,
+    fetchedAtPkt,
+    cacheHit,
+    cacheAgeSeconds,
+  } = await fetchRawGroupTickets(input.refresh ?? false);
 
   const markup: MarkupOptions = {
     markupPkr: input.markupPkr,
@@ -381,9 +808,14 @@ export async function searchGroupTickets(input: SearchGroupTicketsInput) {
   const dest = input.destination ? normalizeAirportCode(input.destination) : undefined;
   const air = input.airline ? normalizeAirlineName(input.airline).toLowerCase() : undefined;
 
+  const { publicOwnGroups, dedupedUnifiedGroups } = resolvePublicGroupTickets(
+    unified,
+    ownGroups,
+  );
+
   const all: NormalizedGroupTicket[] = [
-    ...ownGroups.map((g) => normalizeOwnGroupTicket(g, portalMarginPkr, markup)),
-    ...unified.map((g) => normalizeGroupTicket(g, portalMarginPkr, markup)),
+    ...publicOwnGroups.map((g) => normalizeOwnGroupTicket(g, portalMargin, markup)),
+    ...dedupedUnifiedGroups.map((g) => normalizeGroupTicket(g, portalMargin, markup)),
   ];
 
   const filtered: NormalizedGroupTicket[] = [];
@@ -457,8 +889,8 @@ export async function searchGroupTickets(input: SearchGroupTicketsInput) {
     cacheHit,
     cacheAgeSeconds,
     portalPsfMarginPkr: portalMarginPkr,
-    ownGroupsIncluded: ownGroups.length,
-    unifiedGroupsIncluded: unified.length,
+    ownGroupsIncluded: publicOwnGroups.length,
+    unifiedGroupsIncluded: dedupedUnifiedGroups.length,
     totalScanned: all.length,
     totalMatched: filtered.length,
     results: filtered.slice(0, limit),
@@ -471,15 +903,31 @@ export async function getGroupTicketsByIds(
   markup: MarkupOptions = {},
   refresh = false,
 ): Promise<NormalizedGroupTicket[]> {
-  const { unified, ownGroups, portalMarginPkr } = await fetchRawGroupTickets(refresh);
+  const { unified, ownGroups, portalMargin } = await fetchRawGroupTickets(refresh);
+  const { publicOwnGroups, dedupedUnifiedGroups } = resolvePublicGroupTickets(
+    unified,
+    ownGroups,
+  );
   const all = [
-    ...ownGroups.map((g) => normalizeOwnGroupTicket(g, portalMarginPkr, markup)),
-    ...unified.map((g) => normalizeGroupTicket(g, portalMarginPkr, markup)),
+    ...publicOwnGroups.map((g) => normalizeOwnGroupTicket(g, portalMargin, markup)),
+    ...dedupedUnifiedGroups.map((g) => normalizeGroupTicket(g, portalMargin, markup)),
   ];
+  const byExactId = new Map<string, NormalizedGroupTicket>();
+  const bySuffixId = new Map<string, NormalizedGroupTicket>();
+  for (const ticket of all) {
+    const lower = ticket.id.toLowerCase();
+    if (!byExactId.has(lower)) byExactId.set(lower, ticket);
+    let idx = lower.indexOf(":");
+    while (idx >= 0) {
+      const suffix = lower.slice(idx + 1);
+      if (suffix && !bySuffixId.has(suffix)) bySuffixId.set(suffix, ticket);
+      idx = lower.indexOf(":", idx + 1);
+    }
+  }
   return ticketIds
     .map((id) => {
       const q = id.trim().toLowerCase();
-      return all.find((t) => t.id.toLowerCase() === q || t.id.toLowerCase().endsWith(`:${q}`));
+      return byExactId.get(q) ?? bySuffixId.get(q);
     })
     .filter((t): t is NormalizedGroupTicket => Boolean(t));
 }

@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { TFC_BASE_URL } from "../chrome.js";
 import {
+  KSA_AIRPORTS,
+  buildFlightSectorSummary,
+  cleanTfcHotelName,
   normalizeAirlineName,
   normalizeAirportCode,
   normalizeRoomType,
@@ -28,66 +31,80 @@ import {
   type PackageSearchFilters,
   type WeekdayShort,
 } from "../domain/ranking.js";
-import { formatPktTimestamp } from "../platform.js";
+import { logger } from "../logger.js";
+import {
+  diffIsoCalendarDays,
+  formatPktTimestamp,
+  isValidIsoCalendarDate,
+} from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
+import { TfcCooldownError } from "./pacing.js";
 
 const CACHE_TTL_MS = 180_000;
 
 const rawFlightSchema = z.object({
-  airline: z.string().optional().default(""),
-  flightNo: z.string().optional().default(""),
-  depDate: z.string().optional().default(""),
-  depTime: z.string().optional().default(""),
-  arrDate: z.string().optional().default(""),
-  arrTime: z.string().optional().default(""),
-  sectorFrom: z.string().optional().default(""),
-  sectorTo: z.string().optional().default(""),
-  baggage: z.string().optional().default(""),
-  meal: z.string().optional().default(""),
+  airline: z.string().nullable().optional().transform((v) => v ?? ""),
+  flightNo: z.string().nullable().optional().transform((v) => v ?? ""),
+  depDate: z.string().nullable().optional().transform((v) => v ?? ""),
+  depTime: z.string().nullable().optional().transform((v) => v ?? ""),
+  arrDate: z.string().nullable().optional().transform((v) => v ?? ""),
+  arrTime: z.string().nullable().optional().transform((v) => v ?? ""),
+  sectorFrom: z.string().nullable().optional().transform((v) => v ?? ""),
+  sectorTo: z.string().nullable().optional().transform((v) => v ?? ""),
+  baggage: z.string().nullable().optional().transform((v) => v ?? ""),
+  meal: z.string().nullable().optional().transform((v) => v ?? ""),
 });
 
 const rawHotelSchema = z.object({
-  name: z.string().optional().default(""),
+  name: z.string().nullable().optional().transform((v) => v ?? ""),
   rating: z.number().nullable().optional(),
   checkIn: z.string().nullable().optional(),
   checkOut: z.string().nullable().optional(),
-  nights: z.number().optional(),
-  nightCount: z.number().optional(),
+  nights: z.number().nullable().optional().transform((v) => v ?? undefined),
+  nightCount: z.number().nullable().optional().transform((v) => v ?? undefined),
   location: z
     .object({
-      city: z.string().optional().default(""),
+      city: z.string().nullable().optional().transform((v) => v ?? ""),
       distance: z.union([z.string(), z.number()]).nullable().optional(),
       mapUrl: z.string().nullable().optional(),
     })
-    .optional(),
+    .nullable()
+    .optional()
+    .transform((v) => v ?? undefined),
 });
 
 const rawPackageSchema = z.object({
-  _id: z.string().optional(),
-  id: z.string().optional(),
-  packageName: z.string().optional().default("Unnamed Package"),
-  packageSource: z.string().optional().default("local-db"),
-  days: z.number().optional().default(0),
-  availableRooms: z.number().optional().default(0),
-  internalStatus: z.string().optional().default("Public"),
-  flights: z.array(rawFlightSchema).optional().default([]),
-  hotels: z.array(rawHotelSchema).optional().default([]),
+  _id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  packageName: z.string().nullable().optional().transform((v) => v || "Unnamed Package"),
+  packageSource: z.string().nullable().optional().transform((v) => v || "local-db"),
+  days: z.number().nullable().optional().transform((v) => v ?? 0),
+  availableRooms: z.number().nullable().optional().transform((v) => v ?? 0),
+  internalStatus: z.string().nullable().optional().transform((v) => v || "Public"),
+  flights: z.array(rawFlightSchema).nullable().optional().transform((v) => v ?? []),
+  hotels: z.array(rawHotelSchema).nullable().optional().transform((v) => v ?? []),
   transports: z
     .array(
       z.object({
-        route: z.string().optional().default(""),
-        transportType: z.string().optional().default(""),
+        route: z.string().nullable().optional().transform((v) => v ?? ""),
+        transportType: z.string().nullable().optional().transform((v) => v ?? ""),
       }),
     )
+    .nullable()
     .optional()
-    .default([]),
+    .transform((v) => v ?? []),
   visa: z
     .object({
-      visaType: z.string().optional(),
-      withTransport: z.boolean().optional(),
+      visaType: z.string().nullable().optional().transform((v) => v ?? undefined),
+      withTransport: z.boolean().nullable().optional().transform((v) => v ?? undefined),
     })
     .nullable()
     .optional(),
+  selectedGroupTicketId: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((v) => v?.trim() || null),
   packageTotals: z
     .object({
       double: z.number().nullable().optional(),
@@ -115,20 +132,77 @@ const rawPackageSchema = z.object({
     .optional(),
 });
 
-const rawPackagesResponseSchema = z.object({
+const rawPackagesEnvelopeSchema = z.object({
   success: z.boolean().optional(),
-  data: z.array(rawPackageSchema).default([]),
+  data: z.array(z.unknown()),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 
-type RawPackage = z.infer<typeof rawPackageSchema>;
+export type RawPackage = z.infer<typeof rawPackageSchema>;
 
 let cachedPackages: { fetchedAt: number; fetchedAtPkt: string; items: RawPackage[] } | null = null;
 
+export function clearUmrahPackagesCache(): void {
+  cachedPackages = null;
+}
+
+export function isPublicUmrahPackage(pkg: { internalStatus?: string | null }): boolean {
+  return (pkg.internalStatus ?? "Public").trim().toLowerCase() === "public";
+}
+
 function isoDateOnly(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-  return m?.[1] ?? null;
+  const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  const iso = m?.[1] ?? null;
+  return iso && isValidIsoCalendarDate(iso) ? iso : null;
+}
+
+function firstPositive(
+  primary: number | null | undefined,
+  fallback: number | null | undefined,
+): number | null {
+  if (typeof primary === "number" && Number.isFinite(primary) && primary > 0) {
+    return primary;
+  }
+  if (typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0) {
+    return fallback;
+  }
+  return null;
+}
+
+function summarizeCityHotelStay(cityHotels: NormalizedHotelStay[]): NormalizedHotelStay | null {
+  if (cityHotels.length === 0) return null;
+  const lead = cityHotels[0]!;
+  if (cityHotels.length === 1) return lead;
+
+  const uniqueKeys = new Set(
+    cityHotels.map((h) => cleanTfcHotelName(h.name).toLowerCase() || h.name.trim().toLowerCase()),
+  );
+  if (uniqueKeys.size <= 1) {
+    return lead;
+  }
+
+  const combinedName = cityHotels
+    .map((h) => {
+      const clean = cleanTfcHotelName(h.name) || h.name.trim();
+      return h.nights > 0 ? `${clean} (${h.nights}N)` : clean;
+    })
+    .join(" + ");
+  const distances = cityHotels
+    .map((h) => h.distanceMeters)
+    .filter((d): d is number => d !== null);
+  const ratings = cityHotels
+    .map((h) => h.rating)
+    .filter((r): r is number => r !== null);
+
+  return {
+    ...lead,
+    name: combinedName,
+    rating: ratings.length > 0 ? Math.min(...ratings) : lead.rating,
+    distanceMeters: distances.length > 0 ? Math.max(...distances) : lead.distanceMeters,
+    isShuttle: cityHotels.some((h) => h.isShuttle),
+    nights: cityHotels.reduce((s, h) => s + h.nights, 0),
+  };
 }
 
 export function normalizeRawPackage(
@@ -137,15 +211,16 @@ export function normalizeRawPackage(
   party?: FamilyParty,
   preferredRoomType?: CanonicalRoomType,
   roomAllocations?: RoomAllocationItem[],
+  liveTicketSeatsById?: ReadonlyMap<string, number>,
 ): NormalizedUmrahPackage {
   const id = raw._id ?? raw.id ?? raw.packageName;
   const flights: NormalizedFlightLeg[] = raw.flights.map((f) => ({
     airline: f.airline,
     airlineCanonical: normalizeAirlineName(f.airline),
     flightNo: f.flightNo,
-    depDate: isoDateOnly(f.depDate) ?? f.depDate,
+    depDate: isoDateOnly(f.depDate) ?? "",
     depTime: f.depTime,
-    arrDate: isoDateOnly(f.arrDate) ?? f.arrDate,
+    arrDate: isoDateOnly(f.arrDate) ?? "",
     arrTime: f.arrTime,
     sectorFrom: normalizeAirportCode(f.sectorFrom),
     sectorTo: normalizeAirportCode(f.sectorTo),
@@ -156,15 +231,30 @@ export function normalizeRawPackage(
 
   const firstLeg = flights[0];
   const lastLeg = flights[flights.length - 1];
+  const ksaInboundLeg =
+    flights.find((f) => KSA_AIRPORTS.has(f.sectorTo)) ?? firstLeg;
+  const ksaReturnLeg =
+    flights.length >= 2
+      ? (flights.slice(1).find((f) => KSA_AIRPORTS.has(f.sectorFrom)) ?? lastLeg)
+      : undefined;
+
   const gateway = firstLeg?.sectorFrom ?? null;
-  const landingAirport = firstLeg?.sectorTo ?? null;
-  const sectorParts = flights.flatMap((f, idx) =>
-    idx === 0 ? [f.sectorFrom, f.sectorTo] : [f.sectorTo],
-  );
-  const sectorPattern = sectorParts.join("-");
+  const landingAirport = ksaInboundLeg?.sectorTo ?? null;
+  const sectorPattern =
+    flights.length > 0 ? buildFlightSectorSummary(flights) : "";
 
   const hotels: NormalizedHotelStay[] = raw.hotels.map((h) => {
     const distanceMeters = parseDistanceMeters(h.location?.distance ?? null);
+    const checkIn = isoDateOnly(h.checkIn);
+    const checkOut = isoDateOnly(h.checkOut);
+    const rawNights = h.nights ?? h.nightCount;
+    const derivedNights =
+      rawNights !== undefined && rawNights > 0
+        ? Math.round(rawNights)
+        : checkIn && checkOut
+          ? Math.max(0, diffIsoCalendarDays(checkIn, checkOut) ?? 0)
+          : 0;
+
     return {
       city: h.location?.city ?? "",
       name: h.name,
@@ -172,69 +262,107 @@ export function normalizeRawPackage(
       distanceMeters,
       isShuttle: isShuttleHotel(h.name, distanceMeters),
       mapUrl: h.location?.mapUrl ?? null,
-      checkIn: isoDateOnly(h.checkIn),
-      checkOut: isoDateOnly(h.checkOut),
-      nights: h.nights ?? h.nightCount ?? 0,
+      checkIn,
+      checkOut,
+      nights: derivedNights,
     };
   });
 
-  const makkahHotels = hotels.filter((h) => /makk?ah|mecca/i.test(h.city) || /makk?ah/i.test(h.name));
-  const madinahHotels = hotels.filter((h) => /madin|medin/i.test(h.city) || /madin/i.test(h.name));
+  const classifyHotelCity = (h: NormalizedHotelStay): "makkah" | "madinah" | null => {
+    const city = h.city.trim();
+    if (/makk?ah|mecca/i.test(city)) return "makkah";
+    if (/madin|medin/i.test(city)) return "madinah";
+    if (/makk?ah|mecca/i.test(h.name) && !/madin|medin/i.test(h.name)) return "makkah";
+    if (/madin|medin/i.test(h.name)) return "madinah";
+    return null;
+  };
+
+  const makkahHotels = hotels.filter((h) => classifyHotelCity(h) === "makkah");
+  const madinahHotels = hotels.filter((h) => classifyHotelCity(h) === "madinah");
   const makkahNights = makkahHotels.reduce((s, h) => s + h.nights, 0);
   const madinahNights = madinahHotels.reduce((s, h) => s + h.nights, 0);
 
-  const firstHotelCity = hotels[0]?.city ?? "";
-  const firstCity: "Makkah" | "Madinah" | null = /makk?ah/i.test(firstHotelCity)
-    ? "Makkah"
-    : /madin|medin/i.test(firstHotelCity)
-      ? "Madinah"
-      : null;
+  const firstCityClass = hotels[0] ? classifyHotelCity(hotels[0]) : null;
+  const firstCity: "Makkah" | "Madinah" | null =
+    firstCityClass === "makkah"
+      ? "Makkah"
+      : firstCityClass === "madinah"
+        ? "Madinah"
+        : null;
 
   const incentivePkr =
     raw.packageTotals?.incentive && raw.packageTotals.incentive > 0
       ? Math.round(raw.packageTotals.incentive)
       : 0;
 
-  const pickNet = (primary: number | null | undefined, fallback: number | null | undefined) =>
-    normalizeTfcNetPkr(primary && primary > 0 ? primary : fallback, incentivePkr);
+  // Apply incentive ONLY onto packageTotals-sourced selling rates; NEVER subtract it from raw.rooms.* fallback (E-112).
+  const pickAdultNet = (
+    primary: number | null | undefined,
+    fallback: number | null | undefined,
+  ): number | null => {
+    if (typeof primary === "number" && Number.isFinite(primary) && primary > 0) {
+      return normalizeTfcNetPkr(primary, incentivePkr);
+    }
+    if (typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0) {
+      return normalizeTfcNetPkr(fallback, 0);
+    }
+    return null;
+  };
 
   const roomRates: Record<CanonicalRoomType, ReturnType<typeof applyAlRamlahMarkup>> = {
-    sharing: applyAlRamlahMarkup(pickNet(raw.packageTotals?.shared, raw.rooms?.sharing), markup),
-    quint: applyAlRamlahMarkup(pickNet(raw.packageTotals?.quint, raw.rooms?.quint), markup),
-    quad: applyAlRamlahMarkup(pickNet(raw.packageTotals?.quad, raw.rooms?.quad), markup),
-    triple: applyAlRamlahMarkup(pickNet(raw.packageTotals?.triple, raw.rooms?.triple), markup),
-    double: applyAlRamlahMarkup(pickNet(raw.packageTotals?.double, raw.rooms?.double), markup),
+    sharing: applyAlRamlahMarkup(pickAdultNet(raw.packageTotals?.shared, raw.rooms?.sharing), markup),
+    quint: applyAlRamlahMarkup(pickAdultNet(raw.packageTotals?.quint, raw.rooms?.quint), markup),
+    quad: applyAlRamlahMarkup(pickAdultNet(raw.packageTotals?.quad, raw.rooms?.quad), markup),
+    triple: applyAlRamlahMarkup(pickAdultNet(raw.packageTotals?.triple, raw.rooms?.triple), markup),
+    double: applyAlRamlahMarkup(pickAdultNet(raw.packageTotals?.double, raw.rooms?.double), markup),
   };
 
   const childWithoutBedNetPkr = normalizeTfcNetPkr(
-    raw.packageTotals?.childWithoutBed ?? raw.rooms?.childWithoutPackage,
+    firstPositive(raw.packageTotals?.childWithoutBed, raw.rooms?.childWithoutPackage),
     0,
   );
   const infantNetPkr = normalizeTfcNetPkr(
-    raw.packageTotals?.infant ?? raw.rooms?.InfantWithoutPackage,
+    firstPositive(raw.packageTotals?.infant, raw.rooms?.InfantWithoutPackage),
     0,
   );
+
+  const selectedTicketId = raw.selectedGroupTicketId ?? null;
+  const matchedLiveSeats =
+    selectedTicketId && liveTicketSeatsById?.has(selectedTicketId)
+      ? liveTicketSeatsById.get(selectedTicketId)!
+      : null;
+  const liveTicketSeats =
+    matchedLiveSeats !== null
+      ? raw.availableRooms === 0
+        ? 0
+        : Math.max(0, Math.round(matchedLiveSeats))
+      : null;
 
   const pkg: NormalizedUmrahPackage = {
     id,
     packageName: raw.packageName,
     packageSource: raw.packageSource,
+    internalStatus: raw.internalStatus,
+    selectedGroupTicketId: selectedTicketId,
+    ...(liveTicketSeats !== null ? { liveTicketSeats } : {}),
     days: raw.days,
     availableRooms: raw.availableRooms,
-    departureDate: firstLeg?.depDate ?? null,
-    returnDate: lastLeg?.depDate ?? null,
+    departureDate: (firstLeg?.depDate || null) ?? null,
+    returnDate:
+      (ksaReturnLeg?.depDate || lastLeg?.depDate || null) ?? null,
     gateway,
     landingAirport,
     sectorPattern,
     airline: firstLeg?.airline ?? "",
     airlineCanonical: firstLeg?.airlineCanonical ?? "",
     outboundBaggageKg: firstLeg?.baggageKg ?? null,
-    returnBaggageKg: lastLeg?.baggageKg ?? firstLeg?.baggageKg ?? null,
+    returnBaggageKg:
+      ksaReturnLeg?.baggageKg ?? lastLeg?.baggageKg ?? firstLeg?.baggageKg ?? null,
     firstCity,
     flights,
     hotels,
-    makkahHotel: makkahHotels[0] ?? null,
-    madinahHotel: madinahHotels[0] ?? null,
+    makkahHotel: summarizeCityHotelStay(makkahHotels),
+    madinahHotel: summarizeCityHotelStay(madinahHotels),
     makkahNights,
     madinahNights,
     transportRoute: raw.transports[0]?.route ?? null,
@@ -281,11 +409,23 @@ export async function fetchRawUmrahPackages(refresh = false): Promise<{
   }
 
   const rawJson = await tfcApiGetJson<unknown>("/api/umrahpackages/");
-  const parsed = rawPackagesResponseSchema.parse(rawJson);
+  const envelope = rawPackagesEnvelopeSchema.parse(rawJson);
+  const items: RawPackage[] = [];
+  for (let idx = 0; idx < envelope.data.length; idx++) {
+    const parsedRow = rawPackageSchema.safeParse(envelope.data[idx]);
+    if (parsedRow.success) {
+      items.push(parsedRow.data);
+    } else {
+      logger.warn("Skipped malformed TFC package row", {
+        index: idx,
+        issues: parsedRow.error.issues.slice(0, 3).map((i) => i.message),
+      });
+    }
+  }
   const fetchedAtPkt = formatPktTimestamp();
-  cachedPackages = { fetchedAt: now, fetchedAtPkt, items: parsed.data };
+  cachedPackages = { fetchedAt: Date.now(), fetchedAtPkt, items };
   return {
-    items: parsed.data,
+    items,
     fetchedAtPkt,
     cacheHit: false,
     cacheAgeSeconds: 0,
@@ -329,6 +469,7 @@ export interface SearchPackagesInput {
   departureTimeWindow?: TimeWindow;
   excludeLateNightReturn?: boolean;
   minRooms?: number;
+  includePrivate?: boolean;
   adults?: number;
   childrenWithBed?: number;
   childrenWithoutBed?: number;
@@ -344,6 +485,7 @@ export interface SearchPackagesInput {
 export async function searchUmrahPackages(input: SearchPackagesInput) {
   const { items, fetchedAtPkt, cacheHit, cacheAgeSeconds } =
     await fetchRawUmrahPackages(input.refresh ?? false);
+  const scopedItems = input.includePrivate ? items : items.filter(isPublicUmrahPackage);
 
   const normalizedRooms = (input.roomTypes ?? [])
     .map(normalizeRoomType)
@@ -376,7 +518,7 @@ export async function searchUmrahPackages(input: SearchPackagesInput) {
         }
       : undefined;
 
-  const normalized = items.map((item) =>
+  const normalized = scopedItems.map((item) =>
     normalizeRawPackage(item, markup, party, normalizedRooms[0], normalizedAllocations),
   );
 
@@ -445,8 +587,9 @@ export async function getUmrahPackageDetails(
 ) {
   const { items, fetchedAtPkt, cacheHit, cacheAgeSeconds } =
     await fetchRawUmrahPackages(refresh);
+  const publicItems = items.filter(isPublicUmrahPackage);
   const q = packageIdOrName.trim().toLowerCase();
-  const found = items.find(
+  const found = publicItems.find(
     (p) =>
       p._id?.toLowerCase() === q ||
       p.id?.toLowerCase() === q ||
@@ -475,9 +618,11 @@ export async function compareUmrahPackages(
 ) {
   const { items, fetchedAtPkt, cacheHit, cacheAgeSeconds } =
     await fetchRawUmrahPackages(refresh);
-  const normalized = items.map((item) =>
-    normalizeRawPackage(item, markup, party, preferredRoomType, roomAllocations),
-  );
+  const normalized = items
+    .filter(isPublicUmrahPackage)
+    .map((item) =>
+      normalizeRawPackage(item, markup, party, preferredRoomType, roomAllocations),
+    );
   const selected = packageIds
     .map((id) => {
       const q = id.trim().toLowerCase();
@@ -500,14 +645,17 @@ export async function compareUmrahPackages(
 }
 
 export async function getInventorySummary(refresh = false) {
-  const [{ items, fetchedAtPkt, cacheHit, cacheAgeSeconds }, offersRaw] =
-    await Promise.all([
-      fetchRawUmrahPackages(refresh),
-      tfcApiGetJson<{ data?: { title?: string; name?: string; description?: string; price?: number }[] }>(
-        "/api/specialOffer/getSpecialOffers",
-      ).catch(() => ({ data: [] })),
-    ]);
-  const normalized = items.map((item) => normalizeRawPackage(item));
+  const { items, fetchedAtPkt, cacheHit, cacheAgeSeconds } =
+    await fetchRawUmrahPackages(refresh);
+  const offersRaw = await tfcApiGetJson<{
+    data?: { title?: string; name?: string; description?: string; price?: number }[];
+  }>("/api/specialOffer/getSpecialOffers").catch((err: unknown) => {
+    if (err instanceof TfcCooldownError) throw err;
+    return { data: [] };
+  });
+  const normalized = items
+    .filter(isPublicUmrahPackage)
+    .map((item) => normalizeRawPackage(item));
 
   const gateways = [...new Set(normalized.map((p) => p.gateway).filter(Boolean))].sort();
   const airlines = [...new Set(normalized.map((p) => p.airlineCanonical).filter(Boolean))].sort();

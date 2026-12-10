@@ -4,7 +4,7 @@ import {
   applyAlRamlahMarkup,
   type MarkupOptions,
 } from "../domain/pricing.js";
-import { formatPktTimestamp } from "../platform.js";
+import { formatPktTimestamp, isValidIsoCalendarDate } from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
 import { searchUmrahPackages } from "./packages.js";
 import { searchGroupTickets } from "./tickets.js";
@@ -12,60 +12,62 @@ import { searchGroupTickets } from "./tickets.js";
 const CACHE_TTL_MS = 180_000;
 
 const hotelRoomOptionSchema = z.object({
-  name: z.string().optional().default("Standard Room"),
-  sellingPricePerNight: z.number().optional().default(0),
-  capacity: z.number().optional().default(4),
+  name: z.string().nullable().optional().transform((v) => v || "Standard Room"),
+  sellingPricePerNight: z.number().nullable().optional().transform((v) => v ?? 0),
+  capacity: z.number().nullable().optional().transform((v) => v ?? 4),
 });
 
 const hotelRateSlabSchema = z.object({
-  fromDate: z.string().optional().default(""),
-  toDate: z.string().optional().default(""),
-  roomOptions: z.array(hotelRoomOptionSchema).optional().default([]),
+  fromDate: z.string().nullable().optional().transform((v) => v ?? ""),
+  toDate: z.string().nullable().optional().transform((v) => v ?? ""),
+  roomOptions: z.array(hotelRoomOptionSchema).nullable().optional().transform((v) => v ?? []),
 });
 
 const hotelRecordSchema = z.object({
-  _id: z.string().optional(),
-  hotelName: z.string().optional().default(""),
-  name: z.string().optional().default(""),
-  city: z.string().optional().default(""),
-  country: z.string().optional().default(""),
+  _id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  hotelName: z.string().nullable().optional().transform((v) => v ?? ""),
+  name: z.string().nullable().optional().transform((v) => v ?? ""),
+  city: z.string().nullable().optional().transform((v) => v ?? ""),
+  country: z.string().nullable().optional().transform((v) => v ?? ""),
   distance: z.union([z.number(), z.string()]).nullable().optional(),
   rating: z.number().nullable().optional(),
-  isActive: z.boolean().optional().default(true),
-  roomOptions: z.array(hotelRoomOptionSchema).optional().default([]),
-  rateSlabs: z.array(hotelRateSlabSchema).optional().default([]),
+  isActive: z.boolean().nullable().optional().transform((v) => v ?? true),
+  roomOptions: z.array(hotelRoomOptionSchema).nullable().optional().transform((v) => v ?? []),
+  rateSlabs: z.array(hotelRateSlabSchema).nullable().optional().transform((v) => v ?? []),
 });
 
 const umrahVisaSchema = z.object({
-  _id: z.string().optional(),
-  visaName: z.string().optional().default(""),
-  adultVisaSelling: z.number().optional().default(0),
-  childVisaSelling: z.number().optional().default(0),
-  infantVisaSelling: z.number().optional().default(0),
+  _id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  visaName: z.string().nullable().optional().transform((v) => v ?? ""),
+  adultVisaSelling: z.number().nullable().optional().transform((v) => v ?? 0),
+  childVisaSelling: z.number().nullable().optional().transform((v) => v ?? 0),
+  infantVisaSelling: z.number().nullable().optional().transform((v) => v ?? 0),
 });
 
 const transportRateSchema = z.object({
-  _id: z.string().optional(),
-  selectTransport: z.string().optional().default(""),
-  route: z.string().optional().default(""),
-  sellingRate: z.number().optional().default(0),
-  status: z.string().optional().default("active"),
+  _id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  selectTransport: z.string().nullable().optional().transform((v) => v ?? ""),
+  route: z.string().nullable().optional().transform((v) => v ?? ""),
+  sellingRate: z.number().nullable().optional().transform((v) => v ?? 0),
+  status: z.string().nullable().optional().transform((v) => v || "active"),
 });
 
 const tourVisaSchema = z.object({
-  _id: z.string().optional(),
-  visaTitle: z.string().optional().default(""),
-  country: z.string().optional().default(""),
-  adultSellingPrice: z.number().optional().default(0),
-  childSellingPrice: z.number().optional().default(0),
-  infantSellingPrice: z.number().optional().default(0),
+  _id: z.string().nullable().optional().transform((v) => v ?? undefined),
+  visaTitle: z.string().nullable().optional().transform((v) => v ?? ""),
+  country: z.string().nullable().optional().transform((v) => v ?? ""),
+  adultSellingPrice: z.number().nullable().optional().transform((v) => v ?? 0),
+  childSellingPrice: z.number().nullable().optional().transform((v) => v ?? 0),
+  infantSellingPrice: z.number().nullable().optional().transform((v) => v ?? 0),
 });
 
-type HotelRecord = z.infer<typeof hotelRecordSchema>;
-type HotelRoomOption = z.infer<typeof hotelRoomOptionSchema>;
-type UmrahVisaRecord = z.infer<typeof umrahVisaSchema>;
-type TransportRateRecord = z.infer<typeof transportRateSchema>;
-type TourVisaRecord = z.infer<typeof tourVisaSchema>;
+export type HotelRecord = z.infer<typeof hotelRecordSchema>;
+export type HotelRateSlab = z.infer<typeof hotelRateSlabSchema>;
+export type HotelRoomOption = z.infer<typeof hotelRoomOptionSchema>;
+export type UmrahVisaRecord = z.infer<typeof umrahVisaSchema>;
+export type TransportRateRecord = z.infer<typeof transportRateSchema>;
+export type TourVisaRecord = z.infer<typeof tourVisaSchema>;
 
 let calcCache: {
   fetchedAt: number;
@@ -75,6 +77,10 @@ let calcCache: {
   transports: TransportRateRecord[];
   tourVisas: TourVisaRecord[];
 } | null = null;
+
+export function clearCalculatorCatalogCache(): void {
+  calcCache = null;
+}
 
 export async function fetchCalculatorCatalogs(refresh = false) {
   const now = Date.now();
@@ -86,21 +92,31 @@ export async function fetchCalculatorCatalogs(refresh = false) {
     };
   }
 
-  const [hotelsRaw, visasRaw, transportRaw, tourVisasRaw] = await Promise.all([
-    tfcApiGetJson<{ data?: unknown[] }>("/api/hotels/all"),
-    tfcApiGetJson<unknown[]>("/api/ummrah-visa"),
-    tfcApiGetJson<{ data?: unknown[] }>("/api/transport-route-rates"),
-    tfcApiGetJson<{ data?: unknown[] }>("/api/tour-visa-rates"),
-  ]);
+  const hotelsRaw = await tfcApiGetJson<{ data?: unknown[] }>("/api/hotels/all");
+  const visasRaw = await tfcApiGetJson<unknown>("/api/ummrah-visa");
+  const transportRaw = await tfcApiGetJson<{ data?: unknown[] }>(
+    "/api/transport-route-rates",
+  );
+  const tourVisasRaw = await tfcApiGetJson<{ data?: unknown[] }>(
+    "/api/tour-visa-rates",
+  );
+
+  const visaArray = Array.isArray(visasRaw)
+    ? visasRaw
+    : visasRaw &&
+        typeof visasRaw === "object" &&
+        Array.isArray((visasRaw as { data?: unknown[] }).data)
+      ? (visasRaw as { data: unknown[] }).data
+      : [];
 
   const hotels = z.array(hotelRecordSchema).parse(hotelsRaw.data ?? []);
-  const umrahVisas = z.array(umrahVisaSchema).parse(Array.isArray(visasRaw) ? visasRaw : []);
+  const umrahVisas = z.array(umrahVisaSchema).parse(visaArray);
   const transports = z.array(transportRateSchema).parse(transportRaw.data ?? []);
   const tourVisas = z.array(tourVisaSchema).parse(tourVisasRaw.data ?? []);
   const fetchedAtPkt = formatPktTimestamp();
 
   calcCache = {
-    fetchedAt: now,
+    fetchedAt: Date.now(),
     fetchedAtPkt,
     hotels,
     umrahVisas,
@@ -115,19 +131,97 @@ export async function fetchCalculatorCatalogs(refresh = false) {
   };
 }
 
+export function isPerPersonRoomOption(opt: {
+  name?: string;
+  capacity?: number;
+}): boolean {
+  const name = opt.name ?? "";
+  if (/shar/i.test(name)) return true;
+  if (
+    opt.capacity === 1 &&
+    !/full|single|private|standard|sepr?ate|double|triple|quad|quard|quint/i.test(
+      name,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isTieredPerPersonSuitePool(
+  options: ReadonlyArray<{
+    name?: string;
+    sellingPricePerNight?: number;
+    capacity?: number;
+  }>,
+): boolean {
+  const nonSharing = options.filter(
+    (opt) =>
+      !isPerPersonRoomOption(opt) &&
+      (opt.capacity ?? 0) >= 2 &&
+      (opt.sellingPricePerNight ?? 0) > 0 &&
+      !/standard|sepr?ate|full\s*room/i.test(opt.name ?? ""),
+  );
+  if (nonSharing.length < 2) return false;
+  const impliedRoomTotals = nonSharing.map(
+    (opt) => (opt.sellingPricePerNight ?? 0) * (opt.capacity ?? 1),
+  );
+  const minTotal = Math.min(...impliedRoomTotals);
+  const maxTotal = Math.max(...impliedRoomTotals);
+  return minTotal > 0 && (maxTotal - minTotal) / maxTotal <= 0.12;
+}
+
+export function normalizeWholeRoomNightlyPkr(
+  options: ReadonlyArray<{
+    name?: string;
+    sellingPricePerNight?: number;
+    capacity?: number;
+  }>,
+  picked: { name?: string; sellingPricePerNight?: number; capacity?: number },
+): number {
+  const rawPrice = picked.sellingPricePerNight ?? 0;
+  if (rawPrice <= 0) return 0;
+  if (isTieredPerPersonSuitePool(options) && (picked.capacity ?? 1) > 1) {
+    return Math.round(rawPrice * (picked.capacity ?? 1));
+  }
+  return Math.round(rawPrice);
+}
+
 export function selectRoomOption(
   options: HotelRoomOption[],
   roomMode: "sharing" | "separate" = "sharing",
 ): HotelRoomOption | null {
   if (options.length === 0) return null;
   if (roomMode === "sharing") {
-    const sharing = options.find((o) => /shar/i.test(o.name) || o.capacity === 1);
+    const sharing = options.find((o) => isPerPersonRoomOption(o));
     if (sharing && sharing.sellingPricePerNight > 0) return sharing;
   } else {
-    const sep = options.find((o) => !/shar/i.test(o.name) && o.capacity > 1);
+    const sep = options.find((o) => !isPerPersonRoomOption(o));
     if (sep && sep.sellingPricePerNight > 0) return sep;
   }
   return options.find((o) => o.sellingPricePerNight > 0) ?? options[0] ?? null;
+}
+
+function addDaysIso(isoDate: string, deltaDays: number): string {
+  const baseMs = Date.parse(`${isoDate}T00:00:00Z`);
+  return new Date(baseMs + deltaDays * 86_400_000).toISOString().slice(0, 10);
+}
+
+function resolveHotelPoolForDate(
+  hotel: HotelRecord,
+  dateIso?: string,
+): HotelRoomOption[] {
+  if (dateIso && hotel.rateSlabs.length > 0) {
+    const slab = hotel.rateSlabs.find(
+      (s) =>
+        Boolean(s.fromDate && s.toDate) &&
+        dateIso >= s.fromDate &&
+        dateIso <= s.toDate &&
+        s.roomOptions.length > 0,
+    );
+    if (slab) return slab.roomOptions;
+  }
+  return hotel.roomOptions;
 }
 
 function findHotelRoomQuote(
@@ -135,26 +229,80 @@ function findHotelRoomQuote(
   roomMode: "sharing" | "separate",
   checkInDate?: string,
 ): { optionName: string; nightlyPkr: number; capacity: number; isPerPerson: boolean } | null {
-  let pool = hotel.roomOptions;
-  if (checkInDate && hotel.rateSlabs.length > 0) {
-    const slab = hotel.rateSlabs.find(
-      (s) =>
-        s.fromDate &&
-        s.toDate &&
-        checkInDate >= s.fromDate &&
-        checkInDate <= s.toDate &&
-        s.roomOptions.length > 0,
-    );
-    if (slab) pool = slab.roomOptions;
-  }
+  const pool = resolveHotelPoolForDate(hotel, checkInDate);
   const picked = selectRoomOption(pool, roomMode);
   if (!picked || picked.sellingPricePerNight <= 0) return null;
-  const isPerPerson = /shar/i.test(picked.name) || picked.capacity === 1;
+  const isPerPerson = isPerPersonRoomOption(picked);
+  const nightlyPkr = isPerPerson
+    ? Math.round(picked.sellingPricePerNight)
+    : normalizeWholeRoomNightlyPkr(pool, picked);
   return {
     optionName: picked.name,
-    nightlyPkr: Math.round(picked.sellingPricePerNight),
+    nightlyPkr,
     capacity: picked.capacity,
     isPerPerson,
+  };
+}
+
+function computeProratedHotelStayCost(params: {
+  hotel: HotelRecord;
+  roomMode: "sharing" | "separate";
+  nights: number;
+  startDateIso?: string;
+  billablePax: number;
+  roomsCount: number;
+}): {
+  optionName: string | null;
+  nightlyPkr: number | null;
+  totalPkr: number;
+} {
+  const { hotel, roomMode, nights, startDateIso, billablePax, roomsCount } = params;
+  if (nights <= 0) {
+    const sample = findHotelRoomQuote(hotel, roomMode, startDateIso);
+    return {
+      optionName: sample?.optionName ?? null,
+      nightlyPkr: sample?.nightlyPkr ?? null,
+      totalPkr: 0,
+    };
+  }
+
+  if (!startDateIso || !isValidIsoCalendarDate(startDateIso)) {
+    const quote = findHotelRoomQuote(hotel, roomMode);
+    if (!quote) return { optionName: null, nightlyPkr: null, totalPkr: 0 };
+    const units = quote.isPerPerson ? billablePax : roomsCount;
+    return {
+      optionName: quote.optionName,
+      nightlyPkr: quote.nightlyPkr,
+      totalPkr: quote.nightlyPkr * nights * units,
+    };
+  }
+
+  let totalPkr = 0;
+  let firstOptionName: string | null = null;
+  let quotedNightCount = 0;
+
+  for (let offset = 0; offset < nights; offset++) {
+    const nightIso = addDaysIso(startDateIso, offset);
+    const quote = findHotelRoomQuote(hotel, roomMode, nightIso);
+    if (!quote) continue;
+    if (firstOptionName === null) firstOptionName = quote.optionName;
+    const units = quote.isPerPerson ? billablePax : roomsCount;
+    totalPkr += quote.nightlyPkr * units;
+    quotedNightCount += 1;
+  }
+
+  const effectiveUnits = findHotelRoomQuote(hotel, roomMode, startDateIso)?.isPerPerson
+    ? billablePax
+    : roomsCount;
+  const avgNightlyPkr =
+    quotedNightCount > 0
+      ? Math.round(totalPkr / (quotedNightCount * Math.max(1, effectiveUnits)))
+      : null;
+
+  return {
+    optionName: firstOptionName,
+    nightlyPkr: avgNightlyPkr,
+    totalPkr,
   };
 }
 
@@ -242,7 +390,7 @@ export async function calculateUmrahLandCost(input: UmrahCalculatorInput) {
     catalog.umrahVisas.find((v) =>
       input.withTransportVisa === false
         ? /without/i.test(v.visaName)
-        : /with/i.test(v.visaName),
+        : !/without/i.test(v.visaName) && /with/i.test(v.visaName),
     ) ?? catalog.umrahVisas[0];
 
   const visaNetPkr = visa
@@ -266,21 +414,40 @@ export async function calculateUmrahLandCost(input: UmrahCalculatorInput) {
     return withRequestedMode ?? inCity[0];
   };
 
-  const makkahHotel = pickHotel(/makk?ah/i, input.makkahHotelQuery);
-  const madinahHotel = pickHotel(/madin/i, input.madinahHotelQuery);
+  const makkahHotel = pickHotel(/makk?ah|mecca/i, input.makkahHotelQuery);
+  const madinahHotel = pickHotel(/madin|medin/i, input.madinahHotelQuery);
 
-  const makkahQuote = makkahHotel
-    ? findHotelRoomQuote(makkahHotel, roomMode, input.checkInDate)
+  const makkahCheckInIso =
+    input.checkInDate && isValidIsoCalendarDate(input.checkInDate)
+      ? input.checkInDate
+      : undefined;
+  const madinahCheckInIso = makkahCheckInIso
+    ? addDaysIso(makkahCheckInIso, Math.max(0, input.makkahNights))
+    : undefined;
+
+  const makkahStay = makkahHotel
+    ? computeProratedHotelStayCost({
+        hotel: makkahHotel,
+        roomMode,
+        nights: input.makkahNights,
+        startDateIso: makkahCheckInIso,
+        billablePax,
+        roomsCount,
+      })
     : null;
-  const madinahQuote = madinahHotel
-    ? findHotelRoomQuote(madinahHotel, roomMode, input.checkInDate)
+  const madinahStay = madinahHotel
+    ? computeProratedHotelStayCost({
+        hotel: madinahHotel,
+        roomMode,
+        nights: input.madinahNights,
+        startDateIso: madinahCheckInIso,
+        billablePax,
+        roomsCount,
+      })
     : null;
 
-  const makkahUnits = makkahQuote?.isPerPerson ? billablePax : roomsCount;
-  const madinahUnits = madinahQuote?.isPerPerson ? billablePax : roomsCount;
-
-  const makkahTotalPkr = makkahQuote ? makkahQuote.nightlyPkr * input.makkahNights * makkahUnits : 0;
-  const madinahTotalPkr = madinahQuote ? madinahQuote.nightlyPkr * input.madinahNights * madinahUnits : 0;
+  const makkahTotalPkr = makkahStay?.totalPkr ?? 0;
+  const madinahTotalPkr = madinahStay?.totalPkr ?? 0;
 
   const transport =
     input.privateTransportRoute || input.vehicleType
@@ -322,18 +489,18 @@ export async function calculateUmrahLandCost(input: UmrahCalculatorInput) {
       makkahHotel: makkahHotel
         ? {
             name: makkahHotel.hotelName || makkahHotel.name,
-            roomOption: makkahQuote?.optionName ?? null,
+            roomOption: makkahStay?.optionName ?? null,
             nights: input.makkahNights,
-            nightlyPkr: makkahQuote?.nightlyPkr ?? null,
+            nightlyPkr: makkahStay?.nightlyPkr ?? null,
             totalPkr: makkahTotalPkr,
           }
         : null,
       madinahHotel: madinahHotel
         ? {
             name: madinahHotel.hotelName || madinahHotel.name,
-            roomOption: madinahQuote?.optionName ?? null,
+            roomOption: madinahStay?.optionName ?? null,
             nights: input.madinahNights,
-            nightlyPkr: madinahQuote?.nightlyPkr ?? null,
+            nightlyPkr: madinahStay?.nightlyPkr ?? null,
             totalPkr: madinahTotalPkr,
           }
         : null,
@@ -461,37 +628,35 @@ export async function comparePackageVsDiy(input: {
   const roomType = input.roomType ?? "sharing";
   const totalDays = input.makkahNights + input.madinahNights;
 
-  const [pkgRes, ticketRes, landRes] = await Promise.all([
-    searchUmrahPackages({
-      gateway: input.gateway,
-      dateFrom: input.dateFrom,
-      dateTo: input.dateTo,
-      minDays: Math.max(1, totalDays - 2),
-      maxDays: totalDays + 2,
-      roomTypes: [roomType],
-      markupPkr: input.markupPkr,
-      limit: 3,
-      refresh: input.refresh,
-    }),
-    searchGroupTickets({
-      category: "UMRAH",
-      origin: input.gateway,
-      dateFrom: input.dateFrom,
-      dateTo: input.dateTo,
-      minSeats: adults,
-      markupPkr: input.markupPkr,
-      limit: 3,
-      refresh: input.refresh,
-    }),
-    calculateUmrahLandCost({
-      adults,
-      makkahNights: input.makkahNights,
-      madinahNights: input.madinahNights,
-      roomMode: roomType === "sharing" ? "sharing" : "separate",
-      markupPkr: input.markupPkr,
-      refresh: input.refresh,
-    }),
-  ]);
+  const pkgRes = await searchUmrahPackages({
+    gateway: input.gateway,
+    dateFrom: input.dateFrom,
+    dateTo: input.dateTo,
+    minDays: Math.max(1, totalDays - 2),
+    maxDays: totalDays + 2,
+    roomTypes: [roomType],
+    markupPkr: input.markupPkr,
+    limit: 3,
+    refresh: input.refresh,
+  });
+  const ticketRes = await searchGroupTickets({
+    category: "UMRAH",
+    origin: input.gateway,
+    dateFrom: input.dateFrom,
+    dateTo: input.dateTo,
+    minSeats: adults,
+    markupPkr: input.markupPkr,
+    limit: 3,
+    refresh: input.refresh,
+  });
+  const landRes = await calculateUmrahLandCost({
+    adults,
+    makkahNights: input.makkahNights,
+    madinahNights: input.madinahNights,
+    roomMode: roomType === "sharing" ? "sharing" : "separate",
+    markupPkr: input.markupPkr,
+    refresh: input.refresh,
+  });
 
   const bestPkg = pkgRes.results[0] ?? null;
   const bestTicket = ticketRes.results[0] ?? null;

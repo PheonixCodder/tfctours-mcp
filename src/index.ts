@@ -10,8 +10,21 @@ import { startCoordinatorServer } from "./server.js";
 
 const local = new LocalCore();
 const coordinator = await startCoordinatorServer(local);
+if (coordinator.role === "none") {
+  throw new Error(
+    `Coordinator port ${coordinator.port} is occupied by a non-tfctours or unresponsive listener (role: "none").`,
+  );
+}
 const core: Core =
   coordinator.role === "client" ? new RemoteCore(coordinator.port) : local;
+
+const shutdownCoordinator = (): void => {
+  void coordinator.close().finally(() => {
+    process.exit(0);
+  });
+};
+process.once("SIGINT", shutdownCoordinator);
+process.once("SIGTERM", shutdownCoordinator);
 
 const patienceMs = Number(process.env.TFC_MCP_PATIENCE_MS ?? 45_000);
 const tracker = new TaskTracker(patienceMs);
@@ -242,19 +255,36 @@ server.registerTool(
 server.registerTool(
   "tfc_export_alramlah",
   {
-    title: "Export Al Ramlah Studio v1 JSON",
+    title: "Export Al Ramlah Vendor Sync v2 JSON",
     description:
-      "Export selected TFC Umrah packages in client-safe al-ramlah-studio/v1 JSON format with wholesale and supplier branding stripped.",
+      "Export TFC Umrah packages (preserving upstreamSource) and optional group tickets across tfc-own/mct/al-haider in al-ramlah-vendor-sync/v2 wholesale-net format for Al Ramlah Travels.",
     inputSchema: shapes.export_alramlah,
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   (args) => reply(tracker.runPatient("tfc_export_alramlah", core.export_alramlah(args))),
 );
 
+server.registerTool(
+  "tfc_push_alramlah",
+  {
+    title: "Push TFC Inventory to Al Ramlah Travels (v2 Sync)",
+    description:
+      "Build al-ramlah-vendor-sync/v2 wholesale-net packages[] + tickets[] and POST to Al Ramlah Travels (/api/admin/vendor-sync) using ALRAMLAH_SYNC_TOKEN. Strictly allowlisted to Al Ramlah endpoints (never tfctours.com).",
+    inputSchema: shapes.push_alramlah,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  (args) => reply(tracker.runPatient("tfc_push_alramlah", core.push_alramlah(args))),
+);
+
 logger.info("Starting tfctours-mcp stdio server", {
   role: coordinator.role,
   port: coordinator.port,
-  tools: 15,
+  tools: 16,
 });
 
 await server.connect(new StdioServerTransport());

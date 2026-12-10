@@ -3,10 +3,10 @@ export const TFC_PLAYBOOK = `# tfctours-mcp Operational Playbook (Al Ramlah Trav
 ## 1. Golden Rules (Constitutional)
 - **Strictly Read-Only (\`CONST-SEC-01\`)**: Never click or submit \`Book\`, \`Hold\`, \`Confirm\`, \`Cancel\`, \`Pay\`, \`Save Query\`, or any \`Finance\` mutation.
 - **Zero Secrets in Chat (\`CONST-SEC-02\`)**: Never ask for passwords in chat. Sign in via \`npm run login\` (dedicated Chrome CDP \`:9336\`) or place \`TFC_EMAIL\` / \`TFC_PASSWORD\` in \`~/.tfctours-mcp/.env\` outside Git.
-- **Client Quote Redaction (\`CONST-SEC-03\`)**: Always use \`tfc_format_quote\` / \`tfc_export_alramlah\` for client-facing output — strips 100% of TFC wholesale net PKR, incentives, and \`tfctours.com\` / \`The Flight Centre\` branding.
+- **Client Quote Redaction (\`CONST-SEC-03\`, \`OD-07\`)**: Always use \`tfc_format_quote\` for client-facing WhatsApp quotes — strips 100% of TFC wholesale net PKR, incentives, and \`tfctours.com\` / \`The Flight Centre\` branding. Agency-internal \`tfc_export_alramlah\` / \`tfc_push_alramlah\` emit \`al-ramlah-vendor-sync/v2\` \`trueNetPkr\` exclusively for Al Ramlah Travels' admin-gated \`/api/admin/vendor-sync\`.
 - **Slow Calls**: If any tool returns \`{ still_working: true, task_id }\`, poll \`tfc_wait\` until \`finished: true\`. Never re-invoke the original tool.
 
-## 2. Recommended 15-Tool Decision Tree
+## 2. Recommended 16-Tool Decision Tree
 1. **Session & Balance**: Call \`tfc_status\` first (live agency name, ledger balance, booking counts, PSF margin).
 2. **Explore Inventory**:
    - \`tfc_inventory_summary\` — 1-call catalog of live gateways, airlines, dates, durations, Makkah/Madinah hotels, and **Special Deals**.
@@ -22,8 +22,9 @@ export const TFC_PLAYBOOK = `# tfctours-mcp Operational Playbook (Al Ramlah Trav
    - \`tfc_umrah_calculator\` — Pass \`roomMode: "sharing"\` (per-bed) or \`"separate"\` (whole room) + optional \`vehicleType\` (\`Private Car\`, \`Staria 6 Person\`, \`Hiace 09 Seater\`, \`Private Gmc\`, \`Sharing By Bus\`).
    - \`tfc_tour_calculator\` — Pass \`country\` + optional \`visaDurationDays\` (e.g. Dubai \`30\` vs \`60\` days).
    - \`tfc_package_vs_diy\` — Instant savings verdict: Full Umrah Package vs Umrah Calculator Land + Group Ticket.
-7. **Bookings & Client Outputs**:
+7. **Bookings, Client Quotes & Al Ramlah Vendor Sync**:
    - \`tfc_bookings_list\` — Strictly read-only inspection of Flight, Group, Umrah, and Calculator bookings.
    - \`tfc_format_quote\` — Wholesale-redacted WhatsApp quotes for \`packageIds[]\` OR \`ticketIds[]\`.
-   - \`tfc_export_alramlah\` — \`al-ramlah-studio/v1\` JSON export (supports \`saveToFile: true\`).
+   - \`tfc_export_alramlah\` — \`al-ramlah-vendor-sync/v2\` JSON export (\`packages[]\` preserving \`upstreamSource\` + optional \`tickets[]\`; supports \`saveToFile: true\`).
+   - \`tfc_push_alramlah\` — Builds \`al-ramlah-vendor-sync/v2\` (\`packages[]\` + \`tickets[]\`) and POSTs to \`ALRAMLAH_SYNC_URL\` (\`http://localhost:3000/api/admin/vendor-sync\` or \`https://alramlahtravels.com/...\`) with Bearer \`ALRAMLAH_SYNC_TOKEN\` (supports \`dryRun: true\`).
 `;

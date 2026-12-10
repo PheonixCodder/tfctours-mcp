@@ -24,7 +24,7 @@
 ## Context-Driven & Spec-Driven Orchestration (CDD + SDD)
 
 1. **Ground Truth First**:
-   - Check [docs/CONSTITUTION.md](docs/CONSTITUTION.md) (`CONST-*` non-negotiables), [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md) (`OD-01`–`OD-06`), [docs/INDEX.md](docs/INDEX.md) (Capability Atlas), [PRODUCT.md](PRODUCT.md), and [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md).
+   - Check [docs/CONSTITUTION.md](docs/CONSTITUTION.md) (`CONST-*` non-negotiables), [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md) (`OD-01`–`OD-07`), [docs/INDEX.md](docs/INDEX.md) (Capability Atlas), [PRODUCT.md](PRODUCT.md), and [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md).
 2. **Lifecycle & Deterministic Gates**:
    - **Prompt Recording (`CONST-CDD-01`)**: Record every user prompt and task outcome in [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md) via [prompt-ledger](.agents/skills/prompt-ledger/).
    - `/scope` -> Tracks ordered vertical slices in [docs/scope/scope.md](docs/scope/scope.md).
@@ -50,12 +50,12 @@ npm start             # Start tfctours-mcp stdio server (MCP tools + tfc://playb
 
 ## MCP Tool Surface (`src/index.ts` -> `src/core.ts`)
 
-- `tfc_status`, `tfc_wait`, `tfc_inventory_summary`, `tfc_calculator_catalog`, `tfc_packages_search`, `tfc_packages_compare`, `tfc_package_details`, `tfc_group_tickets_search`, `tfc_flights_search`, `tfc_umrah_calculator`, `tfc_tour_calculator`, `tfc_package_vs_diy`, `tfc_bookings_list`, `tfc_format_quote`, `tfc_export_alramlah`, and resource `tfc://playbook`.
+- `tfc_status`, `tfc_wait`, `tfc_inventory_summary`, `tfc_calculator_catalog`, `tfc_packages_search`, `tfc_packages_compare`, `tfc_package_details`, `tfc_group_tickets_search`, `tfc_flights_search`, `tfc_umrah_calculator`, `tfc_tour_calculator`, `tfc_package_vs_diy`, `tfc_bookings_list`, `tfc_format_quote`, `tfc_export_alramlah`, `tfc_push_alramlah`, and resource `tfc://playbook`.
 
 ## Specs, Journal & Governance Artifacts
 
 - **Constitution & Invariants (`CONST-*`)**: [docs/CONSTITUTION.md](docs/CONSTITUTION.md)
-- **Ratified Owner Decisions (`OD-01`–`OD-06`)**: [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md)
+- **Ratified Owner Decisions (`OD-01`–`OD-07`)**: [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md)
 - **Capability-to-Code-to-Test Atlas**: [docs/INDEX.md](docs/INDEX.md)
 - **Product Truth**: [PRODUCT.md](PRODUCT.md)
 - **Living Scope & Spec Template**: [docs/scope/scope.md](docs/scope/scope.md) & [docs/specs/_TEMPLATE.md](docs/specs/_TEMPLATE.md)
@@ -63,15 +63,16 @@ npm start             # Start tfctours-mcp stdio server (MCP tools + tfc://playb
 
 ## Core Rules (Summary — Full Registry in `docs/CONSTITUTION.md`)
 
-- **Zero Booking / Financial Mutation (`CONST-SEC-01`)**: Never click or submit `Book`, `Hold`, `Confirm`, `Cancel`, `Pay`, `Save Query`, or any `Finance` mutation on `groups.tfctours.com`.
-- **Zero Credential / Cookie / Token Leakage (`CONST-SEC-02`)**: Store optional auto-login secrets strictly in `~/.tfctours-mcp/.env` outside Git; scrub passwords, cookies, emails, phone numbers, and tokens from logs and discovery captures.
-- **Client Wholesale & Supplier Redaction (`CONST-SEC-03`)**: Strip TFC wholesale net PKR, commissions/markups, and `tfctours.com` / `The Flight Centre` branding from all client-facing WhatsApp quotes.
+- **Zero Booking / Financial Mutation (`CONST-SEC-01`)**: Never click or submit `Book`, `Hold`, `Confirm`, `Cancel`, `Pay`, `Save Query`, or any `Finance` mutation on `groups.tfctours.com`; `pushAlRamlahVendorSync` ONLY allows `localhost`, `127.0.0.1`, or `https://alramlahtravels.com` (never `tfctours.com`).
+- **Zero Credential / Cookie / Token Leakage (`CONST-SEC-02`)**: Store optional auto-login & sync secrets (`TFC_EMAIL`/`TFC_PASSWORD`, `ALRAMLAH_SYNC_TOKEN`) strictly in `~/.tfctours-mcp/.env` or `process.env` outside Git; scrub passwords, cookies, emails, phone numbers, `Bearer` headers, and tokens from logs and discovery captures.
+- **Client Wholesale Redaction vs. B2B Sync (`CONST-SEC-03`, `OD-07`)**: Strip TFC wholesale net PKR, commissions/markups, and `tfctours.com` / `The Flight Centre` branding from client-facing `tfc_format_quote`; emit `al-ramlah-vendor-sync/v2` `trueNetPkr` (`packages[]` + `tickets[]`) exclusively to Al Ramlah Travels' admin-gated `/api/admin/vendor-sync`.
 - **100% Zod & Strict TypeScript (`CONST-SEC-04`)**: Validate every MCP input, HTTP payload, and scraped record with `zod`; `0` `any`, `@ts-ignore`, `@ts-expect-error`, or `eslint-disable`. Clean `stdout` (stderr logging only).
 - **True-Net Normalization & Family Math (`CONST-DOM-01`..`02`)**: Normalize TFC wholesale net PKR cleanly, preserve `0` / missing / `"On Request"` tiers as `null`, and apply Haramain `Adults + Children` seat/bed math (`Infants = 0` seats/beds).
+- **Anti-Burst Pacing & 60-Minute Circuit Breaker (`CONST-SYNC-02`)**: `src/site/pacing.ts` enforces `concurrency = 1`, `4,000–8,000ms` human jitter between consecutive `tfcApiGetJson` calls (`0ms` in `VITEST` unless testing pacing), zero `Promise.all` API bursts (all multi-endpoint fetches strictly sequential), and `0`-retry persistent 60-minute `~/.tfctours-mcp/cooldown.json` circuit breakers on HTTP `429/403/502/503/504` or CAPTCHA/2FA challenges.
 
 ## Agent skills (`.agents/skills/`)
 
 - **SDD & CDD Workflow (`jsmastery-pro/skills`)**: [scope](.agents/skills/scope/), [architect](.agents/skills/architect/), [audit](.agents/skills/audit/), [develop](.agents/skills/develop/), [check](.agents/skills/check/), [test](.agents/skills/test/), [debug](.agents/skills/debug/), [document](.agents/skills/document/), [sync](.agents/skills/sync/)
 - **TFC Domain & Governance**: [tfc-portal-dom](.agents/skills/tfc-portal-dom/), [prompt-ledger](.agents/skills/prompt-ledger/)
 
-_Synchronized through Slices 1–9 (`Specs 0001–0010`, Session 01)._
+_Synchronized through Slices 1–11 (`Specs 0001–0012`, `Al Ramlah Spec 0044 / OD-13`, Session 03)._

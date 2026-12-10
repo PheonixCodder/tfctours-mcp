@@ -40,6 +40,9 @@ export interface NormalizedUmrahPackage {
   id: string;
   packageName: string;
   packageSource: string;
+  internalStatus: string;
+  selectedGroupTicketId: string | null;
+  liveTicketSeats?: number | null;
   days: number;
   availableRooms: number;
   departureDate: string | null;

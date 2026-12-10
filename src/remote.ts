@@ -1,11 +1,23 @@
 import { readFileSync } from "node:fs";
 import type { Core } from "./core.js";
 import { DEFAULT_PORT, TOKEN_FILE } from "./server.js";
+import { TfcCooldownError } from "./site/pacing.js";
+
+export const DEFAULT_REMOTE_RPC_TIMEOUT_MS = 180_000;
+
+interface RemoteErrorEnvelope {
+  error?: string;
+  code?: string;
+  httpStatus?: number;
+  cooldownUntilIso?: string;
+  reason?: string;
+}
 
 export class RemoteCore implements Core {
   constructor(
     private readonly port: number = DEFAULT_PORT,
     private readonly tokenFile: string = TOKEN_FILE,
+    private readonly timeoutMs: number = DEFAULT_REMOTE_RPC_TIMEOUT_MS,
   ) {}
 
   private async call(method: keyof Core, args: unknown): Promise<unknown> {
@@ -17,11 +29,40 @@ export class RemoteCore implements Core {
         "x-tfc-token": token,
       },
       body: JSON.stringify(args ?? {}),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
-    const data = (await res.json()) as { error?: string };
+
+    const text = await res.text();
+    let data: unknown = {};
+    if (text.trim()) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        data = { error: text };
+      }
+    }
+
+    const errObj =
+      data && typeof data === "object" ? (data as RemoteErrorEnvelope) : {};
+
+    if (res.status === 429 || errObj.code === "COOLDOWN_ACTIVE") {
+      const status =
+        typeof errObj.httpStatus === "number" ? errObj.httpStatus : 429;
+      const reason =
+        errObj.reason ?? errObj.error ?? `HTTP ${status} cooldown active`;
+      const cooldownUntilIso =
+        errObj.cooldownUntilIso ?? new Date(Date.now() + 3_600_000).toISOString();
+      throw new TfcCooldownError({
+        status,
+        reason,
+        cooldownUntilIso,
+        message: errObj.error,
+      });
+    }
+
     if (!res.ok) {
       throw new Error(
-        data.error ?? `tfctours-mcp owner process answered ${res.status}`,
+        errObj.error ?? `tfctours-mcp owner process answered ${res.status}`,
       );
     }
     return data;
@@ -41,4 +82,5 @@ export class RemoteCore implements Core {
   bookings_list: Core["bookings_list"] = (a) => this.call("bookings_list", a);
   format_quote: Core["format_quote"] = (a) => this.call("format_quote", a);
   export_alramlah: Core["export_alramlah"] = (a) => this.call("export_alramlah", a);
+  push_alramlah: Core["push_alramlah"] = (a) => this.call("push_alramlah", a);
 }
