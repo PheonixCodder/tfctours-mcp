@@ -87,6 +87,12 @@ function createStubCore(overrides?: Partial<Core>): Core {
       packages: [],
       tickets: [],
     }),
+    exportAlramlah: async () => ({
+      schemaVersion: "al-ramlah-vendor-sync/v2",
+      vendor: "tfctours",
+      packages: [],
+      tickets: [],
+    }),
     push_alramlah: async () => ({ ok: true, status: 200 }),
     ...overrides,
   };
@@ -281,7 +287,7 @@ describe("Phase 2 TFC Hardening (Spec 0047: E-103 through E-123)", () => {
     expect(tfc820and821).toHaveLength(2);
     expect(tfc820and821.map((g) => g.hotelOptions?.length ?? 0).sort()).toEqual([1, 2]);
 
-    // group.every() check when one option lacks transport & visa
+    // Spec 0064 (MCP-05): group.some() preserves inclusion when at least one option carries it
     const optWith = normalizeRawPackage({
       ...rawUmrah.data[0]!,
       _id: "inc-with",
@@ -302,8 +308,8 @@ describe("Phase 2 TFC Hardening (Spec 0047: E-103 through E-123)", () => {
       packages: [optWith, optWithout],
       groupByFlightMatrix: true,
     });
-    expect(mixedGroup.packages[0]?.includesVisa).toBe(false);
-    expect(mixedGroup.packages[0]?.includesTransport).toBe(false);
+    expect(mixedGroup.packages[0]?.includesVisa).toBe(true);
+    expect(mixedGroup.packages[0]?.includesTransport).toBe(true);
   });
 
   it("covers: E-107 & E-114 — RT guard, per-row schema isolation, airport aliases & caps", () => {
@@ -601,7 +607,8 @@ describe("Phase 2 TFC Hardening (Spec 0047: E-103 through E-123)", () => {
     const tQuote = formatAlRamlahTicketWhatsAppQuote([ticket], {
       customNote: "Via The Flight Center and TFC desk",
     });
-    expect(tQuote).toContain("Infant: PKR 40,000");
+    // Spec 0064 (AC-3): infant markup aligns with web/ (Math.max(2500, Math.round(5000 * 0.25)) = 2500)
+    expect(tQuote).toContain("Infant: PKR 37,500");
     expect(tQuote).not.toContain("35,000");
     expect(tQuote).not.toMatch(/the flight center|\btfc\b/i);
 

@@ -41,6 +41,7 @@ describe("Coordinator Single-Owner Election & Timeout Shield (Spec 0001)", () =>
       bookings_list: async () => ({ readOnly: true }),
       format_quote: async () => ({ whatsappQuote: "" }),
       export_alramlah: async () => ({ schemaVersion: "al-ramlah-vendor-sync/v2", vendor: "tfctours", packages: [], tickets: [] }),
+      exportAlramlah: async () => ({ schemaVersion: "al-ramlah-vendor-sync/v2", vendor: "tfctours", packages: [], tickets: [] }),
       push_alramlah: async (args) => ({ ok: true, status: 200, dryRun: args.dryRun ?? false }),
     };
 

@@ -13,7 +13,11 @@ import {
   type MarkupOptions,
 } from "../domain/pricing.js";
 import { logger } from "../logger.js";
-import { formatPktTimestamp, isValidIsoCalendarDate } from "../platform.js";
+import {
+  formatPktTimestamp,
+  getPktTodayIso,
+  isValidIsoCalendarDate,
+} from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
 
 const CACHE_TTL_MS = 180_000;
@@ -195,7 +199,7 @@ export function clearGroupTicketsCache(): void {
 }
 
 function normalizePortalMarginConfig(
-  margin: number | PortalMarginConfig,
+  margin: number | { value: number; type: string },
 ): PortalMarginConfig {
   if (typeof margin === "number") {
     return {
@@ -205,7 +209,7 @@ function normalizePortalMarginConfig(
   }
   return {
     value: Number.isFinite(margin.value) && margin.value > 0 ? margin.value : 0,
-    type: margin.type === "percentage" ? "percentage" : "amount",
+    type: /^percent/i.test(margin.type.trim()) ? "percentage" : "amount",
   };
 }
 
@@ -353,14 +357,23 @@ function resolveTicketRouteAndReturn(
       isValidIsoCalendarDate(returnDate) &&
       (outboundDate === null || returnDate >= outboundDate);
     if (!validReturn) {
-      logger.warn("Downgrading round-trip TFC ticket with missing or invalid returnDate", {
-        sector: rawSector,
-        rawType,
-        outboundDate,
-        returnDate,
-      });
-      isRoundTrip = false;
-      returnDate = null;
+      if (returnDate === null && legs.length <= 1) {
+        logger.warn("Downgrading single-leg TFC ticket with round-trip label and missing returnDate", {
+          sector: rawSector,
+          rawType,
+          outboundDate,
+          returnDate,
+        });
+        isRoundTrip = false;
+        returnDate = null;
+      } else {
+        logger.warn("Preserving invalid round-trip TFC ticket returnDate so v2 sync drops corrupt fare", {
+          sector: rawSector,
+          rawType,
+          outboundDate,
+          returnDate,
+        });
+      }
     }
   }
 
@@ -369,7 +382,7 @@ function resolveTicketRouteAndReturn(
 
 export function normalizeGroupTicket(
   raw: RawUnifiedGroup,
-  portalMargin: number | PortalMarginConfig,
+  portalMargin: number | { value: number; type: string },
   markup: MarkupOptions = {},
 ): NormalizedGroupTicket {
   const marginCfg = normalizePortalMarginConfig(portalMargin);
@@ -484,7 +497,7 @@ export function normalizeGroupTicket(
 
 export function normalizeOwnGroupTicket(
   raw: RawOwnGroup,
-  portalMargin: number | PortalMarginConfig,
+  portalMargin: number | { value: number; type: string },
   markup: MarkupOptions = {},
 ): NormalizedGroupTicket {
   const marginCfg = normalizePortalMarginConfig(portalMargin);
@@ -675,11 +688,31 @@ export async function fetchRawGroupTickets(refresh = false) {
   }
 
   const unifiedRaw = await tfcApiGetJson<unknown>("/api/sector/getUnifiedGroups");
-  const ownRaw = await tfcApiGetJson<unknown>("/api/group-ticketing");
+  const reuseCachedOwnGroups =
+    !refresh &&
+    cachedOwnGroupsOnly !== null &&
+    Date.now() - cachedOwnGroupsOnly.fetchedAt < CACHE_TTL_MS;
+  const ownGroups: RawOwnGroup[] = [];
+  if (reuseCachedOwnGroups && cachedOwnGroupsOnly) {
+    ownGroups.push(...cachedOwnGroupsOnly.items);
+  } else {
+    const ownRaw = await tfcApiGetJson<unknown>("/api/group-ticketing");
+    const ownEnv = ownGroupEnvelopeSchema.parse(ownRaw);
+    for (let idx = 0; idx < ownEnv.data.length; idx++) {
+      const parsed = ownGroupSchema.safeParse(ownEnv.data[idx]);
+      if (parsed.success) {
+        ownGroups.push(parsed.data);
+      } else {
+        logger.warn("Skipped malformed own-group TFC ticket row", {
+          index: idx,
+          issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
+        });
+      }
+    }
+  }
   const marginRaw = await tfcApiGetJson<unknown>("/api/sector/getMargin");
 
   const unifiedEnv = unifiedEnvelopeSchema.parse(unifiedRaw);
-  const ownEnv = ownGroupEnvelopeSchema.parse(ownRaw);
   const marginParsed = marginResponseSchema.parse(marginRaw);
 
   const unified: RawUnifiedGroup[] = [];
@@ -695,28 +728,18 @@ export async function fetchRawGroupTickets(refresh = false) {
     }
   }
 
-  const ownGroups: RawOwnGroup[] = [];
-  for (let idx = 0; idx < ownEnv.data.length; idx++) {
-    const parsed = ownGroupSchema.safeParse(ownEnv.data[idx]);
-    if (parsed.success) {
-      ownGroups.push(parsed.data);
-    } else {
-      logger.warn("Skipped malformed own-group TFC ticket row", {
-        index: idx,
-        issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
-      });
-    }
-  }
-
   const portalMargin: PortalMarginConfig = {
     value: marginParsed.data?.value ?? 0,
-    type:
-      marginParsed.data?.type?.trim().toLowerCase() === "percentage"
-        ? "percentage"
-        : "amount",
+    type: /^percent/i.test(marginParsed.data?.type?.trim() ?? "")
+      ? "percentage"
+      : "amount",
   };
   const portalMarginPkr = portalMargin.value;
   const fetchedAtPkt = formatPktTimestamp();
+  const prevOwnFetchedAt =
+    reuseCachedOwnGroups && cachedOwnGroupsOnly
+      ? cachedOwnGroupsOnly.fetchedAt
+      : null;
 
   cachedGroups = {
     fetchedAt: Date.now(),
@@ -727,7 +750,7 @@ export async function fetchRawGroupTickets(refresh = false) {
     portalMargin,
   };
   cachedOwnGroupsOnly = {
-    fetchedAt: cachedGroups.fetchedAt,
+    fetchedAt: prevOwnFetchedAt ?? cachedGroups.fetchedAt,
     items: ownGroups,
   };
 
@@ -785,6 +808,7 @@ export interface SearchGroupTicketsInput {
   markupPercent?: number;
   limit?: number;
   refresh?: boolean;
+  todayPkt?: string;
 }
 
 export async function searchGroupTickets(input: SearchGroupTicketsInput) {
@@ -818,10 +842,24 @@ export async function searchGroupTickets(input: SearchGroupTicketsInput) {
     ...dedupedUnifiedGroups.map((g) => normalizeGroupTicket(g, portalMargin, markup)),
   ];
 
+  const effectiveTodayPkt = input.todayPkt ?? getPktTodayIso();
   const filtered: NormalizedGroupTicket[] = [];
   const nearMisses: TicketNearMiss[] = [];
 
   for (const t of all) {
+    // MCP-12: Never surface expired or corrupt inverted round-trip tickets in search
+    if (t.departureDate && t.departureDate < effectiveTodayPkt) {
+      continue;
+    }
+    if (t.returnDate && t.departureDate && t.returnDate < t.departureDate) {
+      continue;
+    }
+    if (
+      t.isRoundTrip &&
+      (!t.returnDate || !isValidIsoCalendarDate(t.returnDate))
+    ) {
+      continue;
+    }
     const reasons: string[] = [];
     if (cat !== "ALL" && t.category !== cat) reasons.push(`category ${t.category} != ${cat}`);
     if (input.ownGroupsOnly && !t.isOwnGroup) reasons.push("not TFC own group block");

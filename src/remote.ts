@@ -82,5 +82,6 @@ export class RemoteCore implements Core {
   bookings_list: Core["bookings_list"] = (a) => this.call("bookings_list", a);
   format_quote: Core["format_quote"] = (a) => this.call("format_quote", a);
   export_alramlah: Core["export_alramlah"] = (a) => this.call("export_alramlah", a);
+  exportAlramlah: Core["exportAlramlah"] = (a) => this.call("exportAlramlah", a);
   push_alramlah: Core["push_alramlah"] = (a) => this.call("push_alramlah", a);
 }
