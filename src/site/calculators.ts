@@ -4,6 +4,7 @@ import {
   applyAlRamlahMarkup,
   type MarkupOptions,
 } from "../domain/pricing.js";
+import { logger } from "../logger.js";
 import { formatPktTimestamp, isValidIsoCalendarDate } from "../platform.js";
 import { tfcApiGetJson } from "./api.js";
 import { searchUmrahPackages } from "./packages.js";
@@ -32,6 +33,13 @@ const hotelRecordSchema = z.object({
   country: z.string().nullable().optional().transform((v) => v ?? ""),
   distance: z.union([z.number(), z.string()]).nullable().optional(),
   rating: z.number().nullable().optional(),
+  mapUrl: z.string().nullable().optional(),
+  location: z
+    .object({
+      mapUrl: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
   isActive: z.boolean().nullable().optional().transform((v) => v ?? true),
   roomOptions: z.array(hotelRoomOptionSchema).nullable().optional().transform((v) => v ?? []),
   rateSlabs: z.array(hotelRateSlabSchema).nullable().optional().transform((v) => v ?? []),
@@ -69,6 +77,13 @@ export type UmrahVisaRecord = z.infer<typeof umrahVisaSchema>;
 export type TransportRateRecord = z.infer<typeof transportRateSchema>;
 export type TourVisaRecord = z.infer<typeof tourVisaSchema>;
 
+export interface CalculatorQuarantineCounts {
+  hotels: number;
+  umrahVisas: number;
+  transports: number;
+  tourVisas: number;
+}
+
 let calcCache: {
   fetchedAt: number;
   fetchedAtPkt: string;
@@ -76,18 +91,73 @@ let calcCache: {
   umrahVisas: UmrahVisaRecord[];
   transports: TransportRateRecord[];
   tourVisas: TourVisaRecord[];
+  hasTourVisas: boolean;
+  quarantinedCounts: CalculatorQuarantineCounts;
 } | null = null;
 
 export function clearCalculatorCatalogCache(): void {
   calcCache = null;
 }
 
-export async function fetchCalculatorCatalogs(refresh = false) {
+function parseRowsQuarantined<T>(
+  rows: unknown,
+  schema: z.ZodType<T>,
+  label: string,
+): { items: T[]; skippedCount: number } {
+  if (!Array.isArray(rows)) {
+    return { items: [], skippedCount: 0 };
+  }
+  const items: T[] = [];
+  let skippedCount = 0;
+  for (let idx = 0; idx < rows.length; idx++) {
+    const parsed = schema.safeParse(rows[idx]);
+    if (parsed.success) {
+      items.push(parsed.data);
+    } else {
+      skippedCount += 1;
+      logger.warn(`Skipped malformed TFC calculator ${label} row`, {
+        index: idx,
+        issues: parsed.error.issues.slice(0, 3).map((i) => i.message),
+      });
+    }
+  }
+  return { items, skippedCount };
+}
+
+export async function fetchCalculatorCatalogs(
+  refresh = false,
+  options?: { includeTourVisas?: boolean },
+) {
+  const includeTourVisas = options?.includeTourVisas ?? true;
   const now = Date.now();
   if (!refresh && calcCache && now - calcCache.fetchedAt < CACHE_TTL_MS) {
+    if (!includeTourVisas || calcCache.hasTourVisas) {
+      return {
+        ...calcCache,
+        cacheHit: true,
+        cacheAgeSeconds: Math.round((now - calcCache.fetchedAt) / 1000),
+      };
+    }
+    const tourVisasRaw = await tfcApiGetJson<{ data?: unknown[] }>(
+      "/api/tour-visa-rates",
+    );
+    const parsedTourVisas = parseRowsQuarantined(
+      tourVisasRaw?.data,
+      tourVisaSchema,
+      "tourVisa",
+    );
+    calcCache = {
+      ...calcCache,
+      tourVisas: parsedTourVisas.items,
+      hasTourVisas: true,
+      quarantinedCounts: {
+        ...calcCache.quarantinedCounts,
+        tourVisas: parsedTourVisas.skippedCount,
+      },
+    };
     return {
       ...calcCache,
-      cacheHit: true,
+      cacheHit: false,
       cacheAgeSeconds: Math.round((now - calcCache.fetchedAt) / 1000),
     };
   }
@@ -97,9 +167,9 @@ export async function fetchCalculatorCatalogs(refresh = false) {
   const transportRaw = await tfcApiGetJson<{ data?: unknown[] }>(
     "/api/transport-route-rates",
   );
-  const tourVisasRaw = await tfcApiGetJson<{ data?: unknown[] }>(
-    "/api/tour-visa-rates",
-  );
+  const tourVisasRaw = includeTourVisas
+    ? await tfcApiGetJson<{ data?: unknown[] }>("/api/tour-visa-rates")
+    : null;
 
   const visaArray = Array.isArray(visasRaw)
     ? visasRaw
@@ -109,19 +179,40 @@ export async function fetchCalculatorCatalogs(refresh = false) {
       ? (visasRaw as { data: unknown[] }).data
       : [];
 
-  const hotels = z.array(hotelRecordSchema).parse(hotelsRaw.data ?? []);
-  const umrahVisas = z.array(umrahVisaSchema).parse(visaArray);
-  const transports = z.array(transportRateSchema).parse(transportRaw.data ?? []);
-  const tourVisas = z.array(tourVisaSchema).parse(tourVisasRaw.data ?? []);
+  const parsedHotels = parseRowsQuarantined(
+    hotelsRaw?.data,
+    hotelRecordSchema,
+    "hotel",
+  );
+  const parsedUmrahVisas = parseRowsQuarantined(
+    visaArray,
+    umrahVisaSchema,
+    "umrahVisa",
+  );
+  const parsedTransports = parseRowsQuarantined(
+    transportRaw?.data,
+    transportRateSchema,
+    "transport",
+  );
+  const parsedTourVisas = includeTourVisas
+    ? parseRowsQuarantined(tourVisasRaw?.data, tourVisaSchema, "tourVisa")
+    : { items: [] as TourVisaRecord[], skippedCount: 0 };
   const fetchedAtPkt = formatPktTimestamp();
 
   calcCache = {
     fetchedAt: Date.now(),
     fetchedAtPkt,
-    hotels,
-    umrahVisas,
-    transports,
-    tourVisas,
+    hotels: parsedHotels.items,
+    umrahVisas: parsedUmrahVisas.items,
+    transports: parsedTransports.items,
+    tourVisas: parsedTourVisas.items,
+    hasTourVisas: includeTourVisas,
+    quarantinedCounts: {
+      hotels: parsedHotels.skippedCount,
+      umrahVisas: parsedUmrahVisas.skippedCount,
+      transports: parsedTransports.skippedCount,
+      tourVisas: parsedTourVisas.skippedCount,
+    },
   };
 
   return {
@@ -318,6 +409,7 @@ export async function getCalculatorCatalog(input: { city?: string; refresh?: boo
       country: h.country,
       rating: h.rating ?? null,
       distance: h.distance ?? null,
+      mapUrl: h.mapUrl ?? h.location?.mapUrl ?? null,
       roomOptions: h.roomOptions.map((r) => ({
         name: r.name,
         capacity: r.capacity,
@@ -379,7 +471,9 @@ export interface UmrahCalculatorInput {
 }
 
 export async function calculateUmrahLandCost(input: UmrahCalculatorInput) {
-  const catalog = await fetchCalculatorCatalogs(input.refresh ?? false);
+  const catalog = await fetchCalculatorCatalogs(input.refresh ?? false, {
+    includeTourVisas: false,
+  });
   const children = input.children ?? 0;
   const infants = input.infants ?? 0;
   const billablePax = Math.max(1, input.adults + children);

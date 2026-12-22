@@ -124,12 +124,23 @@ export function computeInfantRetailPkr(
     return null;
   }
   const roundedNet = Math.round(infantNetPkr);
-  const pctAdd =
-    options.markupPercent && options.markupPercent > 0
-      ? Math.round((roundedNet * options.markupPercent) / 100)
+  const pct =
+    options.markupPercent &&
+    Number.isFinite(options.markupPercent) &&
+    options.markupPercent > 0
+      ? options.markupPercent
       : 0;
-  const flatAdd =
-    options.markupPkr && options.markupPkr > 0 ? Math.round(options.markupPkr) : 0;
+  const flat =
+    options.markupPkr &&
+    Number.isFinite(options.markupPkr) &&
+    options.markupPkr > 0
+      ? options.markupPkr
+      : 0;
+  if (pct === 0 && flat === 0) {
+    return roundedNet;
+  }
+  const pctAdd = pct > 0 ? Math.round((roundedNet * pct) / 100) : 0;
+  const flatAdd = flat > 0 ? Math.round(flat * 0.25) : 0;
   const effectiveAdd = Math.max(DEFAULT_INFANT_RETAIL_MARKUP_PKR, pctAdd + flatAdd);
   return roundedNet + effectiveAdd;
 }
@@ -265,17 +276,58 @@ export function parseDistanceMeters(raw: string | number | null | undefined): nu
   if (typeof raw === "number") return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return null;
-  const kmMatch = trimmed.match(/([\d.]+)\s*km/);
-  if (kmMatch?.[1]) return Math.round(Number(kmMatch[1]) * 1000);
-  const numMatch = trimmed.match(/(\d+(?:\.\d+)?)/);
-  if (numMatch?.[1]) return Math.round(Number(numMatch[1]));
+
+  // Range in km (e.g. "0.5-0.8 km" -> 800) or single km (e.g. "1.2 km" -> 1200)
+  const kmRangeMatch = trimmed.match(
+    /(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*km\b/,
+  );
+  if (kmRangeMatch?.[2]) {
+    const val = Number(kmRangeMatch[2]) * 1000;
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+  const kmMatch = trimmed.match(/(\d+(?:\.\d+)?)\s*km\b/);
+  if (kmMatch?.[1]) {
+    const val = Number(kmMatch[1]) * 1000;
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+
+  // Range in meters (incl. "merter" typo) -> upper bound (e.g. "(500-550 METER)" -> 550)
+  const meterRangeMatch = trimmed.match(
+    /(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*(?:m(?:e?r?t(?:er|re)s?|trs?)?)\b/,
+  );
+  if (meterRangeMatch?.[2]) {
+    const val = Number(meterRangeMatch[2]);
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+
+  // Single meter value with explicit unit (incl. "merter", "mtr", "metres", "m")
+  const meterUnitMatch = trimmed.match(
+    /(\d+(?:\.\d+)?)\s*(?:m(?:e?r?t(?:er|re)s?|trs?)?)\b/,
+  );
+  if (meterUnitMatch?.[1]) {
+    const val = Number(meterUnitMatch[1]);
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+
+  // Bare numeric or numeric range (e.g. structured distance field "500" or "500-550")
+  const bareRangeMatch = trimmed.match(
+    /^\s*(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*$/,
+  );
+  if (bareRangeMatch?.[2]) {
+    const val = Number(bareRangeMatch[2]);
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+  const bareNumMatch = trimmed.match(/^\s*(\d+(?:\.\d+)?)\s*$/);
+  if (bareNumMatch?.[1]) {
+    const val = Number(bareNumMatch[1]);
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+
   return null;
 }
 
-export function isShuttleHotel(name: string, distanceMeters: number | null): boolean {
-  if (/shuttle/i.test(name)) return true;
-  if (distanceMeters !== null && distanceMeters >= 1200) return true;
-  return false;
+export function isShuttleHotel(name: string, _distanceMeters?: number | null): boolean {
+  return /shuttle/i.test(name);
 }
 
 export function parseSingleBaggageKg(raw: string | null | undefined): number | null {

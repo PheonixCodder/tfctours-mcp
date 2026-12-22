@@ -822,7 +822,7 @@ describe("Al Ramlah Vendor Sync v2 Contract & Push (Spec 0011, OD-07)", () => {
       "tfc:flight:LHE:2026-12-04:2026-12-24:21d:SV735:SV738:local-db",
     );
     expect(matrixPkg.seatsAvailable).toBe(24);
-    expect(matrixPkg.includesTransport).toBe(false); // E-106: group.every() requires all options to include transport
+    expect(matrixPkg.includesTransport).toBe(true); // Spec 0064 (MCP-05): group.some() preserves transport if any option includes it
     expect(matrixPkg.trueNetPkr.sharing).toBe(270000);
     expect(matrixPkg.hotelOptions).toHaveLength(2);
     expect(matrixPkg.hotelOptions?.[0]).toMatchObject({

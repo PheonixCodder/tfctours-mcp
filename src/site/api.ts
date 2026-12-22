@@ -105,6 +105,7 @@ async function executeBrowserGet(
       method: "GET",
       credentials: "include",
       headers,
+      signal: AbortSignal.timeout(45_000),
     });
     const text = await res.text();
     return {

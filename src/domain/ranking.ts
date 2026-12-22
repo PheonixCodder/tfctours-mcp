@@ -63,6 +63,7 @@ export interface NormalizedUmrahPackage {
   madinahNights: number;
   transportRoute: string | null;
   visaIncluded: boolean;
+  visaWithTransport?: boolean;
   incentivePkr: number;
   roomRates: Record<CanonicalRoomType, PricedTier>;
   childWithoutBedNetPkr: number | null;

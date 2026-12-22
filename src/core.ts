@@ -297,6 +297,16 @@ export const shapes = {
     markupPercent: z.number().min(0).max(100).optional(),
     saveToFile: z.boolean().optional().describe("When true, saves JSON to ~/.tfctours-mcp/exports/ (default false)."),
   },
+  exportAlramlah: {
+    ...vendorSyncSharedShape,
+    includeTickets: z
+      .boolean()
+      .optional()
+      .describe("Unified camelCase alias of export_alramlah. When true (or when ticket filters are provided), also include group tickets across tfc-own/mct/al-haider in tickets[] (default false)."),
+    markupPkr: z.number().min(0).optional(),
+    markupPercent: z.number().min(0).max(100).optional(),
+    saveToFile: z.boolean().optional().describe("When true, saves JSON to ~/.tfctours-mcp/exports/ (default false)."),
+  },
   push_alramlah: {
     ...vendorSyncSharedShape,
     includeTickets: z
@@ -330,6 +340,7 @@ export interface Core {
   bookings_list(args: { scope?: BookingScope; status?: BookingStatusFilter }): Promise<unknown>;
   format_quote(args: z.infer<z.ZodObject<typeof shapes.format_quote>>): Promise<unknown>;
   export_alramlah(args: z.infer<z.ZodObject<typeof shapes.export_alramlah>>): Promise<unknown>;
+  exportAlramlah(args: z.infer<z.ZodObject<typeof shapes.exportAlramlah>>): Promise<unknown>;
   push_alramlah(args: z.infer<z.ZodObject<typeof shapes.push_alramlah>>): Promise<unknown>;
 }
 
@@ -449,11 +460,45 @@ export class LocalCore implements Core {
     let ownTicketSeatsById: Map<string, number> | undefined;
 
     const wantPackages =
-      (args.packageIds && args.packageIds.length > 0) ||
+      Boolean(args.packageIds && args.packageIds.length > 0) ||
       args.includePackages !== false;
 
+    const hasTicketFilters = Boolean(
+      (args.ticketIds && args.ticketIds.length > 0) ||
+        args.ticketCategory ||
+        args.ticketOrigin ||
+        args.ticketDestination ||
+        args.ticketAirline ||
+        args.ticketDateFrom ||
+        args.ticketDateTo ||
+        args.ticketMinSeats !== undefined ||
+        args.ticketOwnGroupsOnly,
+    );
+    const wantTickets = Boolean(args.includeTickets || hasTicketFilters);
+
+    let tickets: NormalizedGroupTicket[] = [];
+    if (wantTickets) {
+      if (args.ticketIds && args.ticketIds.length > 0) {
+        tickets = await getGroupTicketsByIds(args.ticketIds, {}, refresh);
+      } else {
+        const res = await searchGroupTickets({
+          category: args.ticketCategory,
+          origin: args.ticketOrigin,
+          destination: args.ticketDestination,
+          airline: args.ticketAirline,
+          dateFrom: args.ticketDateFrom,
+          dateTo: args.ticketDateTo,
+          minSeats: args.ticketMinSeats,
+          ownGroupsOnly: args.ticketOwnGroupsOnly,
+          limit: args.ticketLimit ?? 0,
+          refresh,
+        });
+        tickets = res.results;
+      }
+    }
+
     if (wantPackages) {
-      const ownGroups = await fetchRawOwnGroupTickets(refresh);
+      const ownGroups = await fetchRawOwnGroupTickets(wantTickets ? false : refresh);
       ownTicketSeatsById = new Map<string, number>();
       for (const og of ownGroups) {
         const liveSeats = Math.max(
@@ -485,42 +530,9 @@ export class LocalCore implements Core {
       }
     }
 
-    const hasTicketFilters = Boolean(
-      (args.ticketIds && args.ticketIds.length > 0) ||
-        args.ticketCategory ||
-        args.ticketOrigin ||
-        args.ticketDestination ||
-        args.ticketAirline ||
-        args.ticketDateFrom ||
-        args.ticketDateTo ||
-        args.ticketMinSeats !== undefined ||
-        args.ticketOwnGroupsOnly,
-    );
-
-    let tickets: NormalizedGroupTicket[] = [];
-    if (args.includeTickets || hasTicketFilters) {
-      if (args.ticketIds && args.ticketIds.length > 0) {
-        tickets = await getGroupTicketsByIds(args.ticketIds, {}, refresh);
-      } else {
-        const res = await searchGroupTickets({
-          category: args.ticketCategory,
-          origin: args.ticketOrigin,
-          destination: args.ticketDestination,
-          airline: args.ticketAirline,
-          dateFrom: args.ticketDateFrom,
-          dateTo: args.ticketDateTo,
-          minSeats: args.ticketMinSeats,
-          ownGroupsOnly: args.ticketOwnGroupsOnly,
-          limit: args.ticketLimit ?? 0,
-          refresh,
-        });
-        tickets = res.results;
-      }
-    }
-
     const calculatorCatalog =
       args.includeCalculatorCatalog === true
-        ? await fetchCalculatorCatalogs(refresh)
+        ? await fetchCalculatorCatalogs(refresh, { includeTourVisas: false })
         : undefined;
 
     return buildAlRamlahVendorSyncV2({
@@ -554,6 +566,10 @@ export class LocalCore implements Core {
       return { ...payload, savedFilePath: filePath };
     }
     return payload;
+  }
+
+  async exportAlramlah(args: z.infer<z.ZodObject<typeof shapes.exportAlramlah>>) {
+    return this.export_alramlah(args);
   }
 
   async push_alramlah(args: z.infer<z.ZodObject<typeof shapes.push_alramlah>>) {

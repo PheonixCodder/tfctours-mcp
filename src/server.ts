@@ -31,6 +31,7 @@ export const RPC_METHODS = {
   bookings_list: true,
   format_quote: true,
   export_alramlah: true,
+  exportAlramlah: true,
   push_alramlah: true,
 } as const satisfies Record<keyof Core, true>;
 

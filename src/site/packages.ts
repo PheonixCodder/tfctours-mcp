@@ -201,6 +201,7 @@ function summarizeCityHotelStay(cityHotels: NormalizedHotelStay[]): NormalizedHo
     rating: ratings.length > 0 ? Math.min(...ratings) : lead.rating,
     distanceMeters: distances.length > 0 ? Math.max(...distances) : lead.distanceMeters,
     isShuttle: cityHotels.some((h) => h.isShuttle),
+    mapUrl: lead.mapUrl ?? cityHotels.find((h) => h.mapUrl)?.mapUrl ?? null,
     nights: cityHotels.reduce((s, h) => s + h.nights, 0),
   };
 }
@@ -244,7 +245,8 @@ export function normalizeRawPackage(
     flights.length > 0 ? buildFlightSectorSummary(flights) : "";
 
   const hotels: NormalizedHotelStay[] = raw.hotels.map((h) => {
-    const distanceMeters = parseDistanceMeters(h.location?.distance ?? null);
+    const distanceMeters =
+      parseDistanceMeters(h.location?.distance) ?? parseDistanceMeters(h.name);
     const checkIn = isoDateOnly(h.checkIn);
     const checkOut = isoDateOnly(h.checkOut);
     const rawNights = h.nights ?? h.nightCount;
@@ -366,7 +368,9 @@ export function normalizeRawPackage(
     makkahNights,
     madinahNights,
     transportRoute: raw.transports[0]?.route ?? null,
-    visaIncluded: Boolean(raw.visa),
+    visaIncluded:
+      Boolean(raw.visa) || raw.packageSource.trim().toLowerCase() === "ecrm",
+    visaWithTransport: raw.visa?.withTransport === true,
     incentivePkr,
     roomRates,
     childWithoutBedNetPkr,

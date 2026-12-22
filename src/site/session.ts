@@ -150,6 +150,7 @@ async function attemptSingleAutoLogin(
     await remember.check().catch(() => undefined);
   }
 
+  await waitForTfcPacingSlot(pacingOptions);
   await submitBtn.click();
   await page
     .waitForURL(
