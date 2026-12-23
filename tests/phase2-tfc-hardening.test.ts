@@ -82,13 +82,13 @@ function createStubCore(overrides?: Partial<Core>): Core {
     bookings_list: async () => ({ readOnly: true }),
     format_quote: async () => ({ whatsappQuote: "" }),
     export_alramlah: async () => ({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       packages: [],
       tickets: [],
     }),
     exportAlramlah: async () => ({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       packages: [],
       tickets: [],
@@ -371,12 +371,19 @@ describe("Phase 2 TFC Hardening (Spec 0047: E-103 through E-123)", () => {
     expect(resolveAirlineIataCode(null, "9P586")).toBe("9P");
     expect(normalizeAirlineName("Turkish Airlines")).toBe("Turkish Airlines");
     expect(AlRamlahVendorSyncPayloadV2Schema.safeParse({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
-      vendor: "jinnah",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
+      vendor: "tfctours",
       exportedAtIso: "2026-12-09T10:00:00.000Z",
       packages: [],
       tickets: [],
     }).success).toBe(true);
+    expect(AlRamlahVendorSyncPayloadV2Schema.safeParse({
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
+      vendor: "jinnah",
+      exportedAtIso: "2026-12-09T10:00:00.000Z",
+      packages: [],
+      tickets: [],
+    }).success).toBe(false);
     expect(validateAlRamlahSyncUrl("http://[::1]:3000/api/admin/vendor-sync").hostname).toBe("[::1]");
   });
 

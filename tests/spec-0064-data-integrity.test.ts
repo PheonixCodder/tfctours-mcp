@@ -97,13 +97,13 @@ function createStubCore(overrides?: Partial<Core>): Core {
     bookings_list: async () => ({ readOnly: true }),
     format_quote: async () => ({ whatsappQuote: "" }),
     export_alramlah: async () => ({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       packages: [],
       tickets: [],
     }),
     exportAlramlah: async () => ({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       packages: [],
       tickets: [],
@@ -594,12 +594,12 @@ describe("Spec 0064 AC-3 — tfctours-mcp v2 Data-Integrity & Contract Upgrade",
     const owner = await startCoordinatorServer(
       createStubCore({
         export_alramlah: async (args) => ({
-          schemaVersion: "al-ramlah-vendor-sync/v2",
+          schemaVersion: "al-ramlah-vendor-sync/v2.1",
           vendor: "tfctours",
           echoIncludeTickets: args.includeTickets ?? false,
         }),
         exportAlramlah: async (args) => ({
-          schemaVersion: "al-ramlah-vendor-sync/v2",
+          schemaVersion: "al-ramlah-vendor-sync/v2.1",
           vendor: "tfctours",
           echoIncludeTickets: args.includeTickets ?? false,
         }),
@@ -613,7 +613,7 @@ describe("Spec 0064 AC-3 — tfctours-mcp v2 Data-Integrity & Contract Upgrade",
     const viaSnake = await remote.export_alramlah({ includeTickets: true });
     expect(viaCamel).toEqual(viaSnake);
     expect(viaCamel).toEqual({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       echoIncludeTickets: true,
     });
@@ -694,7 +694,7 @@ describe("Spec 0064 AC-3 — tfctours-mcp v2 Data-Integrity & Contract Upgrade",
     expect(computeInfantRetailPkr(0, { markupPkr: 5000 })).toBeNull();
 
     const richV2Payload = {
-      schemaVersion: "al-ramlah-vendor-sync/v2" as const,
+      schemaVersion: "al-ramlah-vendor-sync/v2.1" as const,
       vendor: "tfctours" as const,
       exportedAtIso: "2026-12-21T15:00:00.000Z",
       portalMeta: {

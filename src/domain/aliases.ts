@@ -260,6 +260,22 @@ export function normalizeAirlineName(input: string): string {
   return input.trim();
 }
 
+/**
+ * Strict anchored tri-state meal parser:
+ * - Positive ("Yes", "True", "Included", "Meal Included", "1") -> true
+ * - Explicit negative ("No", "False", "Not Included", "No Meal", "Without Meal", "None", "0") -> false
+ * - Blank / unrecognized -> null
+ */
+export function parseMealBoolean(rawMeal: string | null | undefined): boolean | null {
+  const cleaned = rawMeal?.trim() ?? "";
+  if (!cleaned) return null;
+  if (/^(?:yes|true|included|meal\s+included|1)$/i.test(cleaned)) return true;
+  if (/^(?:no|false|not\s+included|no\s+meal|without\s+meal|none|0)$/i.test(cleaned)) {
+    return false;
+  }
+  return null;
+}
+
 export function resolveAirlineIataCode(
   airlineName?: string | null,
   flightNumber?: string | null,

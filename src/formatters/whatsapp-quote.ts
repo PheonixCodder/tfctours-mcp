@@ -158,8 +158,14 @@ export function formatAlRamlahTicketWhatsAppQuote(
       `✈ *Airline:* ${t.airlineCanonical || t.airline} · Dep ${t.departureDate ?? "TBC"}${t.returnDate ? ` → Ret ${t.returnDate}` : ""}`,
     );
     if (t.baggage || t.meal) {
+      const mealLabel =
+        t.mealIncluded === true
+          ? "Included"
+          : t.mealIncluded === false
+            ? "No"
+            : "TBC";
       lines.push(
-        `🧳 *Baggage:* ${t.baggage ?? "Standard"} | *Meal:* ${t.mealIncluded ? "Included" : "No"}`,
+        `🧳 *Baggage:* ${t.baggage ?? "Standard"} | *Meal:* ${mealLabel}`,
       );
     }
     const fares = [`Adult: ${formatPkr(t.adultRetailPkr)}`];

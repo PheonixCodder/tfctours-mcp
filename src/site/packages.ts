@@ -7,6 +7,7 @@ import {
   normalizeAirlineName,
   normalizeAirportCode,
   normalizeRoomType,
+  resolveAirlineIataCode,
   type CanonicalRoomType,
 } from "../domain/aliases.js";
 import {
@@ -215,20 +216,33 @@ export function normalizeRawPackage(
   liveTicketSeatsById?: ReadonlyMap<string, number>,
 ): NormalizedUmrahPackage {
   const id = raw._id ?? raw.id ?? raw.packageName;
-  const flights: NormalizedFlightLeg[] = raw.flights.map((f) => ({
-    airline: f.airline,
-    airlineCanonical: normalizeAirlineName(f.airline),
-    flightNo: f.flightNo,
-    depDate: isoDateOnly(f.depDate) ?? "",
-    depTime: f.depTime,
-    arrDate: isoDateOnly(f.arrDate) ?? "",
-    arrTime: f.arrTime,
-    sectorFrom: normalizeAirportCode(f.sectorFrom),
-    sectorTo: normalizeAirportCode(f.sectorTo),
-    baggage: f.baggage,
-    baggageKg: parseSingleBaggageKg(f.baggage),
-    meal: f.meal,
-  }));
+  const flights: NormalizedFlightLeg[] = raw.flights.map((f) => {
+    const rawAirline = f.airline.trim();
+    const resolvedIata = resolveAirlineIataCode(
+      rawAirline || null,
+      f.flightNo,
+      null,
+    );
+    const normalizedNamed = rawAirline ? normalizeAirlineName(rawAirline) : "";
+    const airlineCanonical =
+      (normalizedNamed && normalizedNamed.toLowerCase() !== "unknown"
+        ? normalizedNamed
+        : "") || (resolvedIata ? normalizeAirlineName(resolvedIata) : "");
+    return {
+      airline: rawAirline || airlineCanonical,
+      airlineCanonical,
+      flightNo: f.flightNo,
+      depDate: isoDateOnly(f.depDate) ?? "",
+      depTime: f.depTime,
+      arrDate: isoDateOnly(f.arrDate) ?? "",
+      arrTime: f.arrTime,
+      sectorFrom: normalizeAirportCode(f.sectorFrom),
+      sectorTo: normalizeAirportCode(f.sectorTo),
+      baggage: f.baggage,
+      baggageKg: parseSingleBaggageKg(f.baggage),
+      meal: f.meal,
+    };
+  });
 
   const firstLeg = flights[0];
   const lastLeg = flights[flights.length - 1];

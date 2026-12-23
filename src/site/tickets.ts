@@ -5,6 +5,8 @@ import {
   normalizeAirlineName,
   normalizeAirportCode,
   normalizeGroupCategory,
+  parseMealBoolean,
+  resolveAirlineIataCode,
 } from "../domain/aliases.js";
 import {
   applyAlRamlahMarkup,
@@ -148,7 +150,7 @@ export interface NormalizedGroupTicket {
   outboundBaggageKg: number | null;
   returnBaggageKg: number | null;
   meal: string | null;
-  mealIncluded: boolean;
+  mealIncluded: boolean | null;
   portalPsfMarginPkr: number;
   adultNetPkr: number | null;
   adultRetailPkr: number | null;
@@ -405,8 +407,21 @@ export function normalizeGroupTicket(
       raw.arv_date,
     );
 
-  const airlineRaw = raw.airline?.airline_name || raw.airline?.short_name || "";
   const airlineShortName = raw.airline?.short_name?.trim() || null;
+  const rawAirlineField = raw.airline?.airline_name?.trim() || airlineShortName || "";
+  const resolvedIata = resolveAirlineIataCode(
+    rawAirlineField || null,
+    legs[0]?.flightNo ?? legs[1]?.flightNo ?? null,
+    airlineShortName,
+  );
+  const normalizedNamedAirline = rawAirlineField
+    ? normalizeAirlineName(rawAirlineField)
+    : "";
+  const airlineCanonical =
+    (normalizedNamedAirline && normalizedNamedAirline.toLowerCase() !== "unknown"
+      ? normalizedNamedAirline
+      : "") || (resolvedIata ? normalizeAirlineName(resolvedIata) : "");
+  const airlineRaw = rawAirlineField || airlineCanonical;
 
   // Apply TFC B2B platform margin (/api/sector/getMargin) to non-own unified fares (E-104).
   const rawBaseSelling = raw.sale_price ?? raw.price ?? null;
@@ -454,14 +469,26 @@ export function normalizeGroupTicket(
   const detailMeals = raw.details
     .map((d) => d.meal?.trim() ?? "")
     .filter(Boolean);
+  const topMealTrimmed = raw.meal?.trim() || "";
+  const topMealParsed = parseMealBoolean(topMealTrimmed);
+  const detailMealsParsed = detailMeals.map((m) => ({
+    raw: m,
+    parsed: parseMealBoolean(m),
+  }));
   const mealStr =
-    raw.meal?.trim() ||
-    detailMeals.find((m) => /^yes|included|true$/i.test(m)) ||
+    topMealTrimmed ||
+    detailMealsParsed.find((d) => d.parsed === true)?.raw ||
+    detailMealsParsed.find((d) => d.parsed === false)?.raw ||
     detailMeals[0] ||
     null;
-  const mealIncluded =
-    /^yes|included|true$/i.test(mealStr ?? "") ||
-    detailMeals.some((m) => /^yes|included|true$/i.test(m));
+  const mealIncluded: boolean | null =
+    topMealParsed !== null
+      ? topMealParsed
+      : detailMealsParsed.some((d) => d.parsed === true)
+        ? true
+        : detailMealsParsed.some((d) => d.parsed === false)
+          ? false
+          : null;
 
   return {
     id: `${raw.source}:${String(raw.id)}`,
@@ -474,7 +501,7 @@ export function normalizeGroupTicket(
     destination,
     isRoundTrip,
     airline: airlineRaw,
-    airlineCanonical: normalizeAirlineName(airlineRaw),
+    airlineCanonical,
     airlineShortName,
     departureDate: isoDateOnly(raw.dept_date) ?? legs[0]?.depDate ?? null,
     returnDate,
@@ -535,7 +562,41 @@ export function normalizeOwnGroupTicket(
       ).outboundKg
     : null;
   const bagDisplay = raw.flights.map((f) => f.baggage).filter(Boolean).join(" / ") || null;
-  const mealStr = raw.flights[0]?.meal ?? null;
+  const ownDetailMeals = raw.flights
+    .map((f) => f.meal?.trim() ?? "")
+    .filter(Boolean);
+  const ownDetailParsed = ownDetailMeals.map((m) => ({
+    raw: m,
+    parsed: parseMealBoolean(m),
+  }));
+  const mealStr =
+    raw.flights[0]?.meal?.trim() ||
+    ownDetailParsed.find((d) => d.parsed === true)?.raw ||
+    ownDetailParsed.find((d) => d.parsed === false)?.raw ||
+    ownDetailMeals[0] ||
+    null;
+  const ownMealIncluded: boolean | null =
+    parseMealBoolean(mealStr) ??
+    (ownDetailParsed.some((d) => d.parsed === true)
+      ? true
+      : ownDetailParsed.some((d) => d.parsed === false)
+        ? false
+        : null);
+
+  const rawOwnAirline =
+    raw.airline.trim() || raw.flights[0]?.airline.trim() || "";
+  const ownResolvedIata = resolveAirlineIataCode(
+    rawOwnAirline || null,
+    legs[0]?.flightNo ?? legs[1]?.flightNo ?? null,
+    null,
+  );
+  const ownNormalizedAirline = rawOwnAirline
+    ? normalizeAirlineName(rawOwnAirline)
+    : "";
+  const ownAirlineCanonical =
+    (ownNormalizedAirline && ownNormalizedAirline.toLowerCase() !== "unknown"
+      ? ownNormalizedAirline
+      : "") || (ownResolvedIata ? normalizeAirlineName(ownResolvedIata) : "");
 
   return {
     id: `tfc-own:${raw._id}`,
@@ -547,8 +608,8 @@ export function normalizeOwnGroupTicket(
     origin,
     destination,
     isRoundTrip,
-    airline: raw.airline,
-    airlineCanonical: normalizeAirlineName(raw.airline),
+    airline: rawOwnAirline || ownAirlineCanonical,
+    airlineCanonical: ownAirlineCanonical,
     airlineShortName: null,
     departureDate: legs[0]?.depDate ?? null,
     returnDate,
@@ -557,7 +618,7 @@ export function normalizeOwnGroupTicket(
     outboundBaggageKg: obBag,
     returnBaggageKg: ibBag,
     meal: mealStr,
-    mealIncluded: /^yes|included|true$/i.test(mealStr ?? ""),
+    mealIncluded: ownMealIncluded,
     portalPsfMarginPkr: marginCfg.value,
     adultNetPkr: pricedAdult.tfcNetPkr,
     adultRetailPkr: pricedAdult.retailPkr,

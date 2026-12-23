@@ -255,9 +255,9 @@ server.registerTool(
 server.registerTool(
   "tfc_export_alramlah",
   {
-    title: "Export Al Ramlah Vendor Sync v2 JSON",
+    title: "Export Al Ramlah Vendor Sync v2.1 JSON",
     description:
-      "Export TFC Umrah packages (preserving upstreamSource) and optional group tickets across tfc-own/mct/al-haider in al-ramlah-vendor-sync/v2 wholesale-net format for Al Ramlah Travels.",
+      "Export TFC Umrah packages (preserving upstreamSource) and optional group tickets across tfc-own/mct/al-haider in al-ramlah-vendor-sync/v2.1 wholesale-net format for Al Ramlah Travels.",
     inputSchema: shapes.export_alramlah,
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -267,9 +267,9 @@ server.registerTool(
 server.registerTool(
   "tfc_push_alramlah",
   {
-    title: "Push TFC Inventory to Al Ramlah Travels (v2 Sync)",
+    title: "Push TFC Inventory to Al Ramlah Travels (v2.1 Sync)",
     description:
-      "Build al-ramlah-vendor-sync/v2 wholesale-net packages[] + tickets[] and POST to Al Ramlah Travels (/api/admin/vendor-sync) using ALRAMLAH_SYNC_TOKEN. Strictly allowlisted to Al Ramlah endpoints (never tfctours.com).",
+      "Build al-ramlah-vendor-sync/v2.1 wholesale-net packages[] + tickets[] and POST to Al Ramlah Travels (/api/admin/vendor-sync) using ALRAMLAH_SYNC_TOKEN. Strictly allowlisted to Al Ramlah endpoints (never tfctours.com).",
     inputSchema: shapes.push_alramlah,
     annotations: {
       readOnlyHint: false,

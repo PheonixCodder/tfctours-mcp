@@ -141,7 +141,7 @@ describe("Al Ramlah Vendor Sync v2 Contract & Push (Spec 0011, OD-07)", () => {
     });
 
     expect(() => alRamlahVendorSyncPayloadV2Schema.parse(payload)).not.toThrow();
-    expect(payload.schemaVersion).toBe("al-ramlah-vendor-sync/v2");
+    expect(payload.schemaVersion).toBe("al-ramlah-vendor-sync/v2.1");
     expect(payload.vendor).toBe("tfctours");
     expect(payload.packages).toHaveLength(2);
 
@@ -556,13 +556,13 @@ describe("Al Ramlah Vendor Sync v2 Contract & Push (Spec 0011, OD-07)", () => {
     expect(capturedMethod).toBe("POST");
     expect(capturedAuth).toBe("Bearer env-sync-token-456");
     expect(JSON.parse(capturedBody)).toMatchObject({
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
     });
     expect(result).toMatchObject({
       ok: true,
       status: 200,
-      schemaVersion: "al-ramlah-vendor-sync/v2",
+      schemaVersion: "al-ramlah-vendor-sync/v2.1",
       vendor: "tfctours",
       packagesSent: 0,
       ticketsSent: 0,
