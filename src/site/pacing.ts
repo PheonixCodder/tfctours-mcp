@@ -7,6 +7,8 @@ import { HOME_DIR, atomicWriteFileSync } from "../platform.js";
 export const TFC_COOLDOWN_DURATION_MS = 60 * 60 * 1_000;
 export const TFC_PACING_MIN_JITTER_MS = 4_000;
 export const TFC_PACING_MAX_JITTER_MS = 8_000;
+export const TFC_MAX_REQUESTS_PER_MINUTE = 4;
+export const TFC_SLIDING_WINDOW_MS = 60_000;
 
 export const TFC_CIRCUIT_BREAKER_STATUSES = new Set<number>([
   429,
@@ -42,6 +44,7 @@ const PersistedCooldownSchema = z.object({
 
 const PersistedSlotSchema = z.object({
   lastSlotAtMs: z.number().finite(),
+  recentTimestampsMs: z.array(z.number().finite()).max(30).optional(),
 });
 
 export const TfcCooldownStateSchema = PersistedCooldownSchema.extend({
@@ -58,6 +61,7 @@ export interface TfcPacingOptions {
   nowFn?: () => number;
   minDelayMs?: number;
   maxDelayMs?: number;
+  maxRequestsPerMinute?: number;
   enforceJitterInTest?: boolean;
 }
 
@@ -129,43 +133,71 @@ export function detectTfcChallengeBody(
 }
 
 const lastSlotAtByPath = new Map<string, number>();
+const recentTimestampsByPath = new Map<string, number[]>();
 const pacingTailByPath = new Map<string, Promise<void>>();
 
 function slotFilePathFor(cooldownFilePath: string): string {
   return `${cooldownFilePath}.slot.json`;
 }
 
-function readPersistedSlotAtMs(cooldownFilePath: string): number | undefined {
+function readPersistedSlotState(cooldownFilePath: string): {
+  lastSlotAtMs: number | undefined;
+  recentTimestampsMs: number[];
+} {
   const key = resolve(cooldownFilePath);
-  const inMem = lastSlotAtByPath.get(key);
-  if (inMem !== undefined) return inMem;
+  const inMemLast = lastSlotAtByPath.get(key);
+  const inMemRecent = recentTimestampsByPath.get(key) ?? [];
 
   const slotPath = slotFilePathFor(cooldownFilePath);
-  if (!existsSync(slotPath)) return undefined;
-  try {
-    const parsed = PersistedSlotSchema.safeParse(
-      JSON.parse(readFileSync(slotPath, "utf8")),
-    );
-    if (!parsed.success) return undefined;
-    lastSlotAtByPath.set(key, parsed.data.lastSlotAtMs);
-    return parsed.data.lastSlotAtMs;
-  } catch {
-    return undefined;
+  let diskLast: number | undefined;
+  let diskRecent: number[] = [];
+  if (existsSync(slotPath)) {
+    try {
+      const parsed = PersistedSlotSchema.safeParse(
+        JSON.parse(readFileSync(slotPath, "utf8")),
+      );
+      if (parsed.success) {
+        diskLast = parsed.data.lastSlotAtMs;
+        diskRecent = parsed.data.recentTimestampsMs ?? [];
+      }
+    } catch {
+      // Ignore corrupt slot file
+    }
   }
+
+  const lastSlotAtMs =
+    inMemLast !== undefined && diskLast !== undefined
+      ? Math.max(inMemLast, diskLast)
+      : (inMemLast ?? diskLast);
+  if (lastSlotAtMs !== undefined) {
+    lastSlotAtByPath.set(key, lastSlotAtMs);
+  }
+  const mergedRecent = Array.from(new Set([...inMemRecent, ...diskRecent])).sort(
+    (a, b) => a - b,
+  );
+  if (mergedRecent.length > 0) {
+    recentTimestampsByPath.set(key, mergedRecent.slice(-20));
+  }
+  return { lastSlotAtMs, recentTimestampsMs: mergedRecent };
 }
 
-function writePersistedSlotAtMs(
+function writePersistedSlotState(
   cooldownFilePath: string,
   lastSlotAtMs: number,
+  recentTimestampsMs: readonly number[],
   persistToDisk: boolean,
 ): void {
   const key = resolve(cooldownFilePath);
+  const pruned = recentTimestampsMs
+    .filter((ts) => Number.isFinite(ts) && lastSlotAtMs - ts < TFC_SLIDING_WINDOW_MS)
+    .slice(-20);
   lastSlotAtByPath.set(key, lastSlotAtMs);
+  recentTimestampsByPath.set(key, pruned);
   if (!persistToDisk) return;
   try {
     atomicWriteFileSync(
       slotFilePathFor(cooldownFilePath),
-      JSON.stringify({ lastSlotAtMs }),
+      JSON.stringify({ lastSlotAtMs, recentTimestampsMs: pruned.slice(-15) }),
       0o600,
     );
   } catch {
@@ -177,6 +209,7 @@ export function resetTfcPacingState(cooldownFilePath?: string): void {
   if (cooldownFilePath) {
     const key = resolve(cooldownFilePath);
     lastSlotAtByPath.delete(key);
+    recentTimestampsByPath.delete(key);
     pacingTailByPath.delete(key);
     try {
       rmSync(slotFilePathFor(cooldownFilePath), { force: true });
@@ -193,6 +226,7 @@ export function resetTfcPacingState(cooldownFilePath?: string): void {
     }
   }
   lastSlotAtByPath.clear();
+  recentTimestampsByPath.clear();
   pacingTailByPath.clear();
 }
 
@@ -349,29 +383,55 @@ export async function waitForTfcPacingSlot(
     const randomFn = options?.randomFn ?? Math.random;
     const { minMs, maxMs } = resolveJitterBounds(options);
 
-    const lastAt = readPersistedSlotAtMs(filePath);
+    const { lastSlotAtMs: lastAt, recentTimestampsMs } =
+      readPersistedSlotState(filePath);
+    const maxReqPerMin =
+      options?.maxRequestsPerMinute ?? TFC_MAX_REQUESTS_PER_MINUTE;
     let waitedMs = 0;
     const currentNow = nowFn();
 
-    if (
-      lastAt !== undefined &&
-      maxMs > 0 &&
-      currentNow >= lastAt - 1_000
-    ) {
-      const clampedRandom = Math.min(0.999_999, Math.max(0, randomFn()));
-      const targetSpacingMs =
-        minMs + Math.floor(clampedRandom * (maxMs - minMs + 1));
-      const elapsedMs = Math.max(0, currentNow - lastAt);
-      const remainingMs = Math.max(0, targetSpacingMs - elapsedMs);
-      if (remainingMs > 0) {
-        waitedMs = remainingMs;
-        await sleepFn(remainingMs);
+    if (maxMs > 0) {
+      if (lastAt !== undefined && currentNow >= lastAt - 1_000) {
+        const clampedRandom = Math.min(0.999_999, Math.max(0, randomFn()));
+        const targetSpacingMs =
+          minMs + Math.floor(clampedRandom * (maxMs - minMs + 1));
+        const elapsedMs = Math.max(0, currentNow - lastAt);
+        waitedMs = Math.max(waitedMs, targetSpacingMs - elapsedMs);
+      }
+
+      const activeRecent = recentTimestampsMs.filter(
+        (ts) =>
+          Number.isFinite(ts) &&
+          currentNow - ts < TFC_SLIDING_WINDOW_MS &&
+          ts <= currentNow + 1_000,
+      );
+      if (maxReqPerMin > 0 && activeRecent.length >= maxReqPerMin) {
+        const oldestRelevant = activeRecent[activeRecent.length - maxReqPerMin];
+        if (oldestRelevant !== undefined) {
+          waitedMs = Math.max(
+            waitedMs,
+            oldestRelevant + TFC_SLIDING_WINDOW_MS - currentNow + 250,
+          );
+        }
+      }
+
+      if (waitedMs > 0) {
+        await sleepFn(waitedMs);
       }
     }
 
-    writePersistedSlotAtMs(
+    const recordedNow = nowFn();
+    const nextRecent = [
+      ...recentTimestampsMs.filter(
+        (ts) =>
+          Number.isFinite(ts) && recordedNow - ts < TFC_SLIDING_WINDOW_MS,
+      ),
+      recordedNow,
+    ];
+    writePersistedSlotState(
       filePath,
-      nowFn(),
+      recordedNow,
+      nextRecent,
       maxMs > 0 || !process.env.VITEST,
     );
     return waitedMs;

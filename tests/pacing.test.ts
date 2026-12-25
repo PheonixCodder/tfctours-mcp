@@ -433,4 +433,24 @@ describe("TFC Anti-Burst Pacing, 60-Minute Circuit Breaker & Sequential API Exec
     // Never exceeded concurrency = 1 across all operations
     expect(mock.maxConcurrent).toBe(1);
   });
+
+  it("enforces hard <= 4 req/60s sliding-window cap across consecutive calls", async () => {
+    const cooldownFilePath = join(tempDirs[0]!, "cooldown-rpm.json");
+    let now = 1_700_000_000_000;
+    const pacing = {
+      cooldownFilePath,
+      nowFn: () => now,
+      randomFn: () => 0,
+      sleepFn: async (ms: number) => {
+        now += ms;
+      },
+    };
+
+    for (let i = 0; i < 4; i += 1) {
+      await waitForTfcPacingSlot(pacing);
+    }
+
+    const wait5 = await waitForTfcPacingSlot(pacing);
+    expect(wait5).toBeGreaterThanOrEqual(45_000);
+  });
 });

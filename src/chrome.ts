@@ -59,6 +59,10 @@ export async function isCdpUp(): Promise<boolean> {
   }
 }
 
+export function resetTfcBrowserConnection(): void {
+  browser = null;
+}
+
 export async function launchDedicatedChrome(
   initialUrl: string = TFC_LOGIN_URL,
 ): Promise<void> {
@@ -71,6 +75,9 @@ export async function launchDedicatedChrome(
       `--remote-debugging-port=${CDP_PORT}`,
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
       initialUrl,
     ],
     { detached: true, stdio: "ignore", windowsHide: false },

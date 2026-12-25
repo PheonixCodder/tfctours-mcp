@@ -5,6 +5,7 @@ import {
   TFC_DASHBOARD_URL,
   TFC_LOGIN_URL,
   getTfcPage,
+  resetTfcBrowserConnection,
   withBrowserPageLock,
 } from "../chrome.js";
 import { logger } from "../logger.js";
@@ -80,42 +81,74 @@ export function resetTfcAuthRefreshHistory(): void {
   recentRefreshWindowByKey.clear();
 }
 
+const BROWSER_EVALUATE_OUTER_TIMEOUT_MS = 55_000;
+
 async function executeBrowserGet(
   page: Page,
   fullUrl: string,
 ): Promise<BrowserGetResponse> {
-  return page.evaluate(async (url: string) => {
-    const token =
-      localStorage.getItem("frontend_token") ??
-      localStorage.getItem("token") ??
-      localStorage.getItem("accessToken") ??
-      localStorage.getItem("authToken") ??
-      sessionStorage.getItem("frontend_token") ??
-      sessionStorage.getItem("token") ??
-      null;
-    const headers: Record<string, string> = {
-      accept: "application/json",
-    };
-    if (token) {
-      headers.authorization = token.startsWith("Bearer ")
-        ? token
-        : `Bearer ${token}`;
-    }
-    const res = await fetch(url, {
-      method: "GET",
-      credentials: "include",
-      headers,
-      signal: AbortSignal.timeout(45_000),
+  let outerTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const evalPromise = page.evaluate(async (url: string) => {
+      const token =
+        localStorage.getItem("frontend_token") ??
+        localStorage.getItem("token") ??
+        localStorage.getItem("accessToken") ??
+        localStorage.getItem("authToken") ??
+        sessionStorage.getItem("frontend_token") ??
+        sessionStorage.getItem("token") ??
+        null;
+      const headers: Record<string, string> = {
+        accept: "application/json",
+      };
+      if (token) {
+        headers.authorization = token.startsWith("Bearer ")
+          ? token
+          : `Bearer ${token}`;
+      }
+      const res = await fetch(url, {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+        headers,
+        signal: AbortSignal.timeout(45_000),
+      });
+      const text = await res.text();
+      return {
+        ok: res.ok,
+        status: res.status,
+        text,
+        contentType: res.headers.get("content-type"),
+        cfMitigated: res.headers.get("cf-mitigated"),
+      };
+    }, fullUrl);
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      outerTimer = setTimeout(() => {
+        reject(
+          new Error(
+            `TFC browser evaluate timed out after ${BROWSER_EVALUATE_OUTER_TIMEOUT_MS}ms (CDP tab hung/throttled).`,
+          ),
+        );
+      }, BROWSER_EVALUATE_OUTER_TIMEOUT_MS);
     });
-    const text = await res.text();
-    return {
-      ok: res.ok,
-      status: res.status,
-      text,
-      contentType: res.headers.get("content-type"),
-      cfMitigated: res.headers.get("cf-mitigated"),
-    };
-  }, fullUrl);
+
+    return await Promise.race([evalPromise, timeoutPromise]);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      /timeout|timed out|target closed|browser has been closed|execution context was destroyed|cdp/i.test(
+        msg,
+      )
+    ) {
+      resetTfcBrowserConnection();
+    }
+    throw err;
+  } finally {
+    if (outerTimer !== undefined) {
+      clearTimeout(outerTimer);
+    }
+  }
 }
 
 export interface TfcApiGetOptions {
